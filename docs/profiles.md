@@ -333,6 +333,7 @@ extends = "default"
 
 [filesystem.override]
 allow_sockets = ["~/.docker/run/docker.sock"]  # Docker Desktop on macOS
+# allow_sockets = ["/run/docker.sock"]         # Docker Engine on Linux
 ```
 
 The `docker` command needs more grants. See the complete
@@ -372,10 +373,11 @@ and `profile cani` names the rule that decides a path.
 
 | Topic | macOS | Linux |
 | --- | --- | --- |
-| `allow_sockets` grants | Connecting only, not reading files. | Connecting and reading: a socket is reachable exactly when its path is visible. |
-| With `service_ipc = false` | Works, and opens only the listed sockets. | Refused at launch. The syscall filter cannot open one socket. |
+| `allow_sockets` grants | Connecting only, not reading files. | Connecting and reading. |
+| With `service_ipc = false` | Opens only the listed sockets. | The same. Needs Linux 5.9 or newer. See [selected sockets](#selected-sockets-on-linux). |
+| With `service_ipc = true` | Sockets outside denied paths are open too. | Every socket whose path is visible is open too. |
 | Target absent at startup | Works once it exists. | Not applied for that run. The nearest existing parent decides. |
-| Socket recreated after launch | Works. | Not picked up. Override its directory instead. |
+| Socket created or recreated after launch | Works. | Works with `service_ipc = false`. Otherwise override its directory. |
 
 On both platforms, a **later** profile's `service_ipc = false` or `network = "deny"`
 closes sockets that a parent opened.
@@ -467,7 +469,27 @@ local policies are masked and protected against ancestor renames.
 uses a private network namespace and denies socket/socketpair creation except
 route-netlink needed for bubblewrap setup. Online `runtime.service_ipc=false`
 blocks AF_UNIX and AF_VSOCK socket creation, including abstract Unix endpoints.
-Anonymous socketpairs remain available for child-to-child IPC when online.
+Anonymous stream and seqpacket socketpairs remain available for child-to-child IPC
+when online. Datagram pairs are blocked, because they can send to any host socket.
+
+#### Selected sockets on Linux
+
+With `service_ipc = false`, `override.allow_sockets` opens only the listed sockets:
+
+- lilbox stays running outside the sandbox and makes each connection itself.
+- It checks the real location of every requested path, so links cannot lead elsewhere.
+- Abstract sockets and all other paths stay closed.
+- Only stream sockets work. Docker, SSH agents, and most services use these.
+- Socket options that a program sets **before** connecting are lost.
+- If lilbox is killed, new connections fail. Nothing else opens.
+- lilbox passes on the exit status and termination signals of the sandbox.
+
+lilbox removes variables such as `SSH_AUTH_SOCK` and `DOCKER_HOST` while
+`service_ipc = false`, on both platforms. Set one inside the sandbox if needed:
+
+```sh
+lilbox -p agent exec env SSH_AUTH_SOCK="$SSH_AUTH_SOCK" ssh-add -l
+```
 
 System CA files come from system read grants. Public CA variables do not grant
 access to custom bundles. TLS verification is never disabled.
@@ -478,7 +500,7 @@ access to custom bundles. TLS verification is never disabled.
 
 | Platform | Restrictions |
 | --- | --- |
-| Linux | Blocks new Unix/VM service sockets through seccomp. |
+| Linux | Blocks new Unix/VM service sockets through seccomp, except [selected sockets](#selected-sockets-on-linux). |
 | macOS | Blocks named Unix bind/connect/inbound operations, except the system DNS resolver socket when online; restricts Mach lookups to directory lookup and, online, DNS/public-trust services. |
 
 Both remove common D-Bus, SSH/GPG-agent, Docker, and container service environment

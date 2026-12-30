@@ -808,18 +808,13 @@ fn cani_connect_socket_distinguishes_each_restriction() {
     let quiet = "mode = \"open\"\n[runtime]\nservice_ipc = false";
     let (allowed, text) = ask(quiet, "~/other.sock");
     assert!(!allowed && text.contains("runtime.service_ipc = false [s]"));
-    if cfg!(target_os = "linux") {
-        assert!(text.contains("seccomp") && text.contains("service_ipc = true"));
-        assert!(!text.contains("allow_sockets"), "{text}");
-    } else {
-        assert!(
-            text.contains("allow_sockets = [\"~/other.sock\"]"),
-            "{text}"
-        );
-        let (allowed, text) = ask(&format!("{quiet}\n{open}"), docker);
-        assert!(allowed, "{text}");
-        assert!(text.contains("and runtime.service_ipc = false"), "{text}");
-    }
+    assert!(
+        text.contains("allow_sockets = [\"~/other.sock\"]"),
+        "{text}"
+    );
+    let (allowed, text) = ask(&format!("{quiet}\n{open}"), docker);
+    assert!(allowed, "{text}");
+    assert!(text.contains("and runtime.service_ipc = false"), "{text}");
     #[cfg(target_os = "macos")]
     assert!(
         fixture

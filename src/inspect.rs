@@ -492,16 +492,7 @@ fn socket_answer(
         policy.service_ipc,
         loaded.origin("runtime.service_ipc", None)
     );
-    if cfg!(target_os = "linux") {
-        if !policy.service_ipc {
-            let mut result = answer(
-                false,
-                format!("{ipc} blocks every Unix socket through seccomp"),
-            );
-            result.advice = set(&["[runtime]", "service_ipc = true"]);
-            result.advice.push("Linux cannot open a single socket while service IPC is off. This enables service IPC broadly; ask again afterwards, because path rules still apply.".into());
-            return Ok(result);
-        }
+    if cfg!(target_os = "linux") && policy.service_ipc {
         // Visibility is the only per-path control, so the file rules decide.
         let mut result = path_answer(loaded, policy, paths, input, Access::Socket, false)?;
         result.reason = format!("{ipc}; path visibility decides: {}", result.reason);
@@ -517,8 +508,13 @@ fn socket_answer(
         return Ok(result);
     }
     let verdict = policy.verdict(&aliases, Access::Socket);
-    let resolver = aliases.contains(Path::new(MACOS_RESOLVER_SOCKET));
-    let file_note = "A socket override does not allow reading files there.";
+    let macos = cfg!(target_os = "macos");
+    let resolver = macos && aliases.contains(Path::new(MACOS_RESOLVER_SOCKET));
+    let file_note = if macos {
+        "A socket override does not allow reading files there."
+    } else {
+        "On Linux, a socket override also makes the path readable."
+    };
     match verdict.rule {
         Some(deny) if !verdict.allowed => {
             let access = Access::Socket;

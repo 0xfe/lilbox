@@ -1,4 +1,4 @@
-# Lets an agent use Docker. This is a macOS example; see below for Linux.
+# Lets an agent use Docker, on macOS or Linux. Linux needs kernel 5.9 or newer.
 # WARNING: Docker access usually means host file access. Whoever can talk to the
 # Docker API can start a container that mounts any host directory, including the
 # credentials that lilbox denies. Use this only for agents and images you trust.
@@ -7,8 +7,8 @@ extends = "default"
 
 [filesystem]
 # The docker command and its plugins (compose, buildx). Absent paths grant nothing.
-# The command connects through the link /var/run/docker.sock, so it must read that
-# link. Other sockets in /private/var/run stay closed.
+# On macOS, the command connects through the link /var/run/docker.sock, so it must read
+# that link. Other sockets in /private/var/run stay closed.
 allow_read = [
   "/Applications/Docker.app/Contents/Resources",
   "~/.docker/cli-plugins",
@@ -16,13 +16,10 @@ allow_read = [
 ]
 
 [filesystem.override]
-# Credential protection denies ~/.docker/run. This reopens one socket in it.
-# It allows connecting, not reading files; saved registry logins stay denied.
+# Credential protection denies Docker's sockets. This reopens one per platform, and
+# every other local socket stays closed. Saved registry logins stay denied.
 # OrbStack: use "~/.orbstack/run/docker.sock" instead.
-allow_sockets = ["~/.docker/run/docker.sock"]
-
-# Linux cannot open one socket while service IPC is off. Replace the list above
-# with ["/run/docker.sock"], and turn IPC on. This also exposes other sockets in
-# directories that the profile grants:
-# [runtime]
-# service_ipc = true
+allow_sockets = [
+  "~/.docker/run/docker.sock", # Docker Desktop on macOS
+  "/run/docker.sock",          # Docker Engine on Linux
+]

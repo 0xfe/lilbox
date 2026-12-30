@@ -440,6 +440,8 @@ sys.exit(os.waitstatus_to_exitcode(status))
     }
 }
 
+#[path = "support/gate.rs"]
+mod gate;
 #[path = "support/hardening.rs"]
 mod hardening;
 #[path = "support/precedence.rs"]

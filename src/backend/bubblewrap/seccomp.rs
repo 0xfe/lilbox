@@ -3,6 +3,17 @@
 use crate::config::Network;
 use anyhow::Result;
 
+/// How the sandbox may use Unix sockets while networking is allowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnixSockets {
+    /// No syscall restriction (`runtime.service_ipc = true`).
+    Open,
+    /// Creation reaches the gate, which must be installed as well. See `gate.rs`.
+    Gated,
+    /// None can be created.
+    Blocked,
+}
+
 /// Human-readable summary displayed alongside rendered bubblewrap arguments.
 pub fn description(network: Network) -> &'static str {
     if network == Network::Deny {
@@ -14,25 +25,39 @@ pub fn description(network: Network) -> &'static str {
 
 /// Refuse architectures whose syscall numbers and argument layout are unsupported.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-pub fn filter(_network: Network, _service_ipc: bool) -> Result<Vec<u8>> {
+pub fn filter(_network: Network, _unix: UnixSockets) -> Result<Vec<u8>> {
     anyhow::bail!("bubblewrap syscall filtering supports only x86_64 and aarch64 Linux")
 }
 
-/// Encode native-endian sock_filter instructions for the supported Linux ABIs.
-/// Each tuple is (opcode, true-skip, false-skip, immediate); skips are relative
-/// to the next instruction, so edits must preserve each block's branch lengths.
+/// Refuse the socket gate on the same architectures.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn gate_filter() -> Result<Vec<libc::sock_filter>> {
+    anyhow::bail!("bubblewrap syscall filtering supports only x86_64 and aarch64 Linux")
+}
+
+/// One instruction: opcode, true-skip, false-skip, immediate. Skips are relative to
+/// the next instruction, so edits must preserve each block's branch lengths.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn filter(network: Network, service_ipc: bool) -> Result<Vec<u8>> {
-    // BPF_LD | BPF_W | BPF_ABS: load a u32 from struct seccomp_data.
-    const LOAD: u16 = 0x20;
-    // BPF_JMP | BPF_JEQ | BPF_K: compare the accumulator to an immediate.
-    const EQ: u16 = 0x15;
-    // BPF_JMP | BPF_JSET | BPF_K: test whether any masked bit is set.
-    const SET: u16 = 0x45;
-    // BPF_RET | BPF_K: terminate evaluation with a seccomp action.
-    const RET: u16 = 0x06;
-    // SECCOMP_RET_ERRNO: reject the syscall with EPERM, keeping the process alive.
-    const DENY: u32 = 0x0005_0000 | libc::EPERM as u32;
+type Instruction = (u16, u8, u8, u32);
+/// BPF_LD | BPF_W | BPF_ABS: load a u32 from struct seccomp_data.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const LOAD: u16 = 0x20;
+/// BPF_ALU | BPF_AND | BPF_K: keep only the masked bits.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const AND: u16 = 0x54;
+/// BPF_JMP | BPF_JEQ | BPF_K: compare the accumulator to an immediate.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const EQ: u16 = 0x15;
+/// BPF_JMP | BPF_JSET | BPF_K: test whether any masked bit is set.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const SET: u16 = 0x45;
+/// BPF_RET | BPF_K: terminate evaluation with a seccomp action.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const RET: u16 = 0x06;
+
+/// Start a program that kills other ABIs and leaves the syscall number loaded.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn prologue() -> Vec<Instruction> {
     // SECCOMP_RET_KILL_PROCESS: incompatible ABIs must never reach number matching.
     const KILL: u32 = 0x8000_0000;
     #[cfg(target_arch = "x86_64")]
@@ -41,7 +66,8 @@ pub fn filter(network: Network, service_ipc: bool) -> Result<Vec<u8>> {
     let arch = 0xc000_00b7;
     // seccomp_data stores nr at byte 0, arch at byte 4, and six u64 args at
     // byte 16. Validate the audit architecture before loading the syscall number.
-    let mut code: Vec<(u16, u8, u8, u32)> = vec![
+    #[allow(unused_mut)]
+    let mut code = vec![
         (LOAD, 0, 0, 4),
         (EQ, 1, 0, arch),
         (RET, 0, 0, KILL),
@@ -50,6 +76,35 @@ pub fn filter(network: Network, service_ipc: bool) -> Result<Vec<u8>> {
     // x32 shares AUDIT_ARCH_X86_64 but uses different syscall numbers.
     #[cfg(target_arch = "x86_64")]
     code.extend([(SET, 0, 1, 0x4000_0000), (RET, 0, 0, KILL)]);
+    code
+}
+
+/// Pause `socket(AF_UNIX)` and every `connect` for the gate. The filter returned by
+/// `filter` still applies: the kernel lets its errors win over a pause.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn gate_filter() -> Result<Vec<libc::sock_filter>> {
+    let mut code = prologue();
+    code.extend([
+        (EQ, 3, 0, libc::SYS_connect as u32),
+        (EQ, 0, 3, libc::SYS_socket as u32),
+        (LOAD, 0, 0, 16),
+        (EQ, 0, 1, libc::AF_UNIX as u32),
+        (RET, 0, 0, libc::SECCOMP_RET_USER_NOTIF),
+        (RET, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ]);
+    let filter = code.into_iter().map(|(code, jt, jf, k)| {
+        // Named fields match the kernel's struct sock_filter.
+        libc::sock_filter { code, jt, jf, k }
+    });
+    Ok(filter.collect())
+}
+
+/// Encode native-endian sock_filter instructions for the supported Linux ABIs.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn filter(network: Network, unix: UnixSockets) -> Result<Vec<u8>> {
+    // SECCOMP_RET_ERRNO: reject the syscall with EPERM, keeping the process alive.
+    const DENY: u32 = 0x0005_0000 | libc::EPERM as u32;
+    let mut code = prologue();
     let mut denied = vec![
         libc::SYS_unshare,
         libc::SYS_setns,
@@ -99,15 +154,32 @@ pub fn filter(network: Network, service_ipc: bool) -> Result<Vec<u8>> {
             (LOAD, 0, 0, 0),
         ]);
     }
-    if network == Network::Allow && !service_ipc {
+    if network == Network::Allow && unix != UnixSockets::Open {
         // Named and abstract Unix sockets (and VM service sockets) must not
-        // reach host services. socketpair remains private child-to-child IPC.
+        // reach host services. A gate decides about Unix sockets instead.
+        let family = if unix == UnixSockets::Gated {
+            libc::AF_VSOCK
+        } else {
+            libc::AF_UNIX
+        };
         code.extend([
             (EQ, 0, 5, libc::SYS_socket as u32),
             (LOAD, 0, 0, 16),
-            (EQ, 0, 1, libc::AF_UNIX as u32),
+            (EQ, 0, 1, family as u32),
             (RET, 0, 0, DENY),
             (EQ, 0, 1, libc::AF_VSOCK as u32),
+            (RET, 0, 0, DENY),
+            (LOAD, 0, 0, 0),
+        ]);
+        // socketpair remains private child-to-child IPC, but only for connected
+        // types. A datagram socket could send to, or connect to, any host socket.
+        // The low four bits of the second argument hold the type.
+        code.extend([
+            (EQ, 0, 6, libc::SYS_socketpair as u32),
+            (LOAD, 0, 0, 24),
+            (AND, 0, 0, 0xf),
+            (EQ, 2, 0, libc::SOCK_STREAM as u32),
+            (EQ, 1, 0, libc::SOCK_SEQPACKET as u32),
             (RET, 0, 0, DENY),
             (LOAD, 0, 0, 0),
         ]);
@@ -169,6 +241,7 @@ mod tests {
                         data[value as usize..value as usize + 4].try_into().unwrap(),
                     )
                 }
+                0x54 => accumulator &= value,
                 0x15 | 0x45 => {
                     let yes = if op == 0x15 {
                         accumulator == value
@@ -190,7 +263,7 @@ mod tests {
         let arch = 0xc000_003e;
         #[cfg(target_arch = "aarch64")]
         let arch = 0xc000_00b7;
-        let bytes = filter(Network::Allow, false).unwrap();
+        let bytes = filter(Network::Allow, UnixSockets::Blocked).unwrap();
         for domain in [libc::AF_UNIX, libc::AF_VSOCK] {
             assert_eq!(
                 evaluate(
@@ -226,6 +299,69 @@ mod tests {
         );
     }
 
+    /// Only connected pair types are private: a datagram socket can pick any receiver.
+    #[test]
+    fn socket_pairs_cannot_address_other_sockets() {
+        #[cfg(target_arch = "x86_64")]
+        let arch = 0xc000_003e;
+        #[cfg(target_arch = "aarch64")]
+        let arch = 0xc000_00b7;
+        let deny = 0x0005_0000 | libc::EPERM as u32;
+        for (unix, datagram, family) in [
+            (UnixSockets::Blocked, deny, deny),
+            (UnixSockets::Gated, deny, 0x7fff_0000),
+            (UnixSockets::Open, 0x7fff_0000, 0x7fff_0000),
+        ] {
+            let bytes = filter(Network::Allow, unix).unwrap();
+            let call = |nr: libc::c_long, kind: i32| {
+                let args = [libc::AF_UNIX as u64, kind as u64, 0, 0, 0, 0];
+                evaluate(&bytes, arch, nr as u32, args)
+            };
+            for flags in [0, libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK] {
+                for kind in [libc::SOCK_STREAM, libc::SOCK_SEQPACKET] {
+                    assert_eq!(call(libc::SYS_socketpair, kind | flags), 0x7fff_0000);
+                }
+                // The kernel treats raw Unix sockets as datagram sockets.
+                for kind in [libc::SOCK_DGRAM, libc::SOCK_RAW] {
+                    assert_eq!(call(libc::SYS_socketpair, kind | flags), datagram);
+                }
+            }
+            assert_eq!(
+                call(libc::SYS_socket, libc::SOCK_STREAM),
+                family,
+                "{unix:?}"
+            );
+            assert_eq!(call(libc::SYS_read, 0), 0x7fff_0000);
+        }
+    }
+
+    /// The gate must see every connect and every new Unix socket, and nothing else.
+    #[test]
+    fn gate_pauses_only_unix_sockets_and_connect() {
+        #[cfg(target_arch = "x86_64")]
+        let arch = 0xc000_003e;
+        #[cfg(target_arch = "aarch64")]
+        let arch = 0xc000_00b7;
+        let mut bytes = Vec::new();
+        for step in gate_filter().unwrap() {
+            bytes.extend(step.code.to_ne_bytes());
+            bytes.extend([step.jt, step.jf]);
+            bytes.extend(step.k.to_ne_bytes());
+        }
+        let call = |nr: libc::c_long, first: i32| {
+            evaluate(&bytes, arch, nr as u32, [first as u64, 1, 0, 0, 0, 0])
+        };
+        let pause = libc::SECCOMP_RET_USER_NOTIF;
+        assert_eq!(call(libc::SYS_connect, 7), pause);
+        assert_eq!(call(libc::SYS_socket, libc::AF_UNIX), pause);
+        assert_eq!(call(libc::SYS_socket, libc::AF_INET), 0x7fff_0000);
+        assert_eq!(call(libc::SYS_sendmsg, libc::AF_UNIX), 0x7fff_0000);
+        assert_eq!(
+            evaluate(&bytes, 0, libc::SYS_connect as u32, [0; 6]),
+            0x8000_0000
+        );
+    }
+
     /// Exercise branch offsets and syscall argument checks without installing a kernel filter.
     #[test]
     fn filter_enforces_abi_network_namespace_and_terminal_boundaries() {
@@ -236,7 +372,7 @@ mod tests {
         let deny = 0x0005_0000 | libc::EPERM as u32;
         let allow = 0x7fff_0000;
         for network in [Network::Allow, Network::Deny] {
-            let bytes = filter(network, true).unwrap();
+            let bytes = filter(network, UnixSockets::Open).unwrap();
             let call = |nr: libc::c_long, arg0: u64, arg1: u64, arg2: u64| {
                 evaluate(&bytes, arch, nr as u32, [arg0, arg1, arg2, 0, 0, 0])
             };

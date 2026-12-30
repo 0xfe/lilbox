@@ -48,12 +48,14 @@ the working directory is a grant root, not a detected Git repository root.
 | [src/backend/seatbelt.rs](../src/backend/seatbelt.rs) | Seatbelt rendering and `sandbox-exec` command construction. |
 | [src/backend/bubblewrap.rs](../src/backend/bubblewrap.rs) | Linux mount planning, validation, read-only diagnostics, and bubblewrap command construction. |
 | [src/backend/bubblewrap/seccomp.rs](../src/backend/bubblewrap/seccomp.rs) | Native-ABI syscall filtering for Linux x86_64/aarch64. |
+| [src/backend/bubblewrap/gate.rs](../src/backend/bubblewrap/gate.rs) | Opens selected Unix sockets from outside the sandbox while all others stay blocked. |
 | [src/backend/runtime.sb](../src/backend/runtime.sb) | Explicit basic runtime capability bundle for closed profiles. |
 | [src/trust.rs](../src/trust.rs) | Descriptor-backed profile identity, owner/mode checks, and pre-exec revalidation. |
 | [src/temporary.rs](../src/temporary.rs) | Read-only scratch selection and per-launch allocation. |
 | [src/launch.rs](../src/launch.rs) | Scratch directory validation, process hardening, Unix process replacement. |
 | [profiles/](../profiles/) | Embedded permissive/default/isolated/pi profiles; the agent guide is bundled from docs/. |
 | [tests/support/precedence.rs](../tests/support/precedence.rs) | Real-sandbox precedence tests shared by both backends, with an independent statement of the rule. |
+| [tests/support/gate.rs](../tests/support/gate.rs) | Linux socket gate tests: real clients, attempts to reach other sockets, races, and signals. |
 
 The library exposes these modules; the binary coordinates them. `anyhow` carries
 contextual errors, Clap parses arguments, Serde/TOML parse configuration, `tempfile`
@@ -441,8 +443,7 @@ Regions are applied parent-first, in one order with the grants:
   decides. Mounting it would create a file on the host.
 - Existing ancestors of every rule's path are mounted too, so they cannot be renamed.
 - Visibility is the only control per path, so a socket override also makes the path
-  readable. Seccomp cannot open one socket: an effective `allow_sockets` with
-  `service_ipc=false` is refused at launch.
+  readable. With `service_ipc=false`, the [socket gate](#linux-socket-gate) decides instead.
 
 Missing denies are ignored at startup and do
 not pin or restrict their parents. The effective Policy records ignored paths for
@@ -467,6 +468,40 @@ objects live through process replacement; only those descriptors are exempt from
 inherited-descriptor closing. Each file mask gets its own descriptor because
 bubblewrap consumes it. Rendering shows descriptor placeholders and a filter
 summary. The launch still passes arguments directly, never through a shell.
+
+### Linux socket gate
+
+Seccomp filters cannot read the path given to `connect`. When `service_ipc=false` and an
+override opens a socket, a second filter pauses two system calls until lilbox answers:
+
+| Call | Answer |
+| --- | --- |
+| `socket(AF_UNIX)` | A stand-in: one end of a dead socket pair. Only stream sockets. |
+| `connect` on a stand-in | lilbox resolves the path, asks `Policy::region`, connects its own socket, and puts it in the stand-in's place. |
+| `connect` on anything else | Continues in the kernel. |
+
+Why this is safe:
+
+- A program can change its arguments after lilbox reads them. This does not matter:
+  - lilbox uses its own copy of the path, and never lets the kernel read it again.
+  - A stand-in counts as connected, so the kernel refuses to connect it elsewhere.
+  - No process inside ever holds a Unix socket that is still unconnected.
+- That last rule needs the other filter to block datagram pairs and `io_uring`, which
+  could create or connect sockets without the paused calls. Keep these together.
+- The path is resolved, checked, opened without following links, and then connected
+  through the opened file.
+- The bubblewrap filter allows `socket(AF_UNIX)` only if the gate is present. The kernel
+  fails paused calls when lilbox is gone.
+
+Process model:
+
+- lilbox starts bubblewrap as a child instead of replacing itself. The child installs the
+  gate filter before `exec`, and sends the kernel's listener to lilbox.
+- lilbox must stay an ancestor of the sandbox. Linux may otherwise forbid reading the
+  requested path from the caller's memory.
+- It forwards termination signals and exits with bubblewrap's status. Bubblewrap is
+  killed if lilbox dies.
+- `doctor` closes selected sockets for its probe, so it needs no gate.
 
 ## Environment construction
 
@@ -533,7 +568,8 @@ consumed by bubblewrap before it executes the target. Keeping allocation and dir
 outside the hook avoids unsafe work in the process-launch callback.
 
 Descriptors 0–2 are preserved. File descriptors opened by the
-target after launch are governed by the sandbox. Successful process replacement
+target after launch are governed by the sandbox. Except with the
+[socket gate](#linux-socket-gate), successful process replacement
 leaves no lilbox parent that must forward signals or translate exit codes.
 Bubblewrap itself supervises the private PID namespace and target.
 It uses `--new-session` to detach the host controlling terminal while preserving

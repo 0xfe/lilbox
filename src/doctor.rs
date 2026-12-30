@@ -196,7 +196,14 @@ fn dns_probe(loaded: &mut config::LoadedProfile, paths: &ContextPaths) -> Result
         return Ok(Lookup::Unknown("no probe exists for this platform".into()));
     }
     loaded.profile.runtime.temporary_directory = false;
-    let policy = loaded.policy(paths)?;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut policy = loaded.policy(paths)?;
+    // Opening selected sockets needs lilbox to answer requests during the run. The
+    // probe uses no socket, so it runs with all of them closed instead.
+    #[cfg(target_os = "linux")]
+    policy
+        .rules
+        .retain(|rule| rule.effect != crate::rules::Effect::Override(crate::rules::Access::Socket));
     if policy.network == config::Network::Deny {
         let origin = loaded.origin("network", None);
         return Ok(Lookup::Unknown(format!(

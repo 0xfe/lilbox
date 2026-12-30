@@ -469,7 +469,9 @@ fn check_overrides(
         let Effect::Override(access) = rule.effect else {
             continue;
         };
-        if cfg!(target_os = "linux") && !rule.resolved.exists() {
+        // Selected sockets are opened from outside, so they may appear later.
+        let selected = access == Access::Socket && !policy.service_ipc;
+        if cfg!(target_os = "linux") && !selected && !rule.resolved.exists() {
             // An absent deny is ignored too, and then there is nothing to reopen.
             let own = aliases(rule);
             let outcome = if policy.denies().any(|deny| deny.matches(&own)) {
@@ -490,10 +492,6 @@ fn check_overrides(
                     format!("{} is inactive: {reason}", describe(rule)),
                 );
             }
-            continue;
-        }
-        // Linux refuses to launch this combination; rendering reports that error.
-        if cfg!(target_os = "linux") && access == Access::Socket && !policy.service_ipc {
             continue;
         }
         let local = project && rule.layer == loaded.documents.len();
