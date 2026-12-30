@@ -472,32 +472,52 @@ fn overrides_follow_links_that_stay_inside_the_denied_path() {
     }
 }
 
-/// A granted directory must keep its identity, or a program could swap it for a
-/// link and have the next launch grant the link's target.
+/// A program must not turn a granted path into a link, or the next launch would
+/// grant the link's target.
 #[test]
 #[ignore = "requires the native host sandbox; run just test-sandbox"]
-fn granted_directories_cannot_be_replaced_by_links() {
+fn granted_paths_cannot_be_replaced_by_links() {
+    // Swap two names atomically, which avoids both removal and creation.
+    const SWAP: &str = "/usr/bin/perl -e 'my ($a, $b) = @ARGV; symlink($ENV{HOME} . \"/startup\", $a); exit(syscall(488, -2, $a, -2, $b, 2) ? 1 : 0)' \"$TMPDIR/swap\" ~/state/cache";
     let tree = Tree::new();
-    fs::create_dir_all(tree.home.join("state/cache")).unwrap();
+    let (cache, state) = (tree.home.join("state/cache"), tree.home.join("state"));
     fs::create_dir(tree.home.join("startup")).unwrap();
+    fs::create_dir_all(&cache).unwrap();
     tree.profile(
         "p",
-        "version = 1\nextends = \"isolated\"\n[filesystem]\nallow_write = [\"~/state/cache\"]",
+        "version = 1\nextends = \"isolated\"\n[filesystem]\nallow_write = [\"~/state/cache\", \"~/state/later\"]",
     );
-    for script in [
-        "rmdir ~/state/cache && ln -s ~/startup ~/state/cache",
-        "mv ~/state/cache ~/state/old && ln -s ~/startup ~/state/cache",
-        "mv ~/state/cache \"$TMPDIR/old\" && ln -s ~/startup ~/state/cache",
-    ] {
-        let output = tree.run("p", &["/bin/sh", "-c", script]);
-        assert!(!output.status.success(), "{script}: {output:?}");
-        assert!(!tree.home.join("state/cache").is_symlink(), "{script}");
+    let shell = |script: &str| tree.run("p", &["/bin/sh", "-ec", script]);
+    let mut attacks = vec![
+        "rmdir ~/state/cache; ln -s ~/startup ~/state/cache",
+        "mv ~/state/cache \"$TMPDIR/old\"; ln -s ~/startup ~/state/cache",
+        // This path is granted but absent, so there is nothing to replace.
+        "ln -s ~/startup ~/state/later",
+        "ln -s ~/startup \"$TMPDIR/new\"; mv \"$TMPDIR/new\" ~/state/later",
+    ];
+    if cfg!(target_os = "macos") {
+        attacks.push(SWAP);
     }
-    // Everything inside stays fully usable, including emptying the directory.
-    let script = "cd ~/state/cache && mkdir a && echo 1 > a/f && mv a b && rm -r b && ls -A";
-    let output = tree.run("p", &["/bin/sh", "-ec", script]);
+    for attack in attacks {
+        let output = shell(attack);
+        assert!(!output.status.success(), "{attack}: {output:?}");
+        for path in [&cache, &state.join("later")] {
+            assert!(!path.is_symlink(), "{attack}: {path:?}");
+        }
+        assert!(cache.is_dir(), "{attack}");
+    }
+    // Everything inside stays fully usable, including emptying the directory and
+    // saving a file by renaming a new copy over it.
+    let script = "cd ~/state/cache; mkdir a; echo 1 > a/f; mv a b; rm -r b; ln -s x l; rm l; echo 1 > f; echo 2 > n; mv n f; rm f; ls -A";
+    let output = shell(script);
     assert!(
         output.status.success() && output.stdout.is_empty(),
         "{output:?}"
     );
+    // macOS can also create the absent path, as a file or by renaming one.
+    if cfg!(target_os = "macos") {
+        let output =
+            shell("echo 1 > \"$TMPDIR/n\"; mv \"$TMPDIR/n\" ~/state/later; cat ~/state/later");
+        assert!(output.status.success(), "{output:?}");
+    }
 }

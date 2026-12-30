@@ -18,6 +18,9 @@ use std::{
 /// Stateless renderer for macOS's sandbox profile language (SBPL).
 pub struct Seatbelt;
 
+/// The one socket that macOS name lookup needs, open whenever networking is.
+pub const RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
+
 /// Encode a path as one SBPL string literal, never as executable policy text.
 fn quote(path: &Path) -> Result<String> {
     let value = path.to_str().context("Seatbelt paths must be UTF-8")?;
@@ -88,8 +91,9 @@ fn pinned(policy: &Policy) -> BTreeSet<PathBuf> {
             if is_deny || path.is_dir() {
                 pins.extend(path.ancestors().skip(1).map(Path::to_path_buf));
             }
-            // An agent could also replace a granted directory with a symlink, and
-            // the next launch would grant the link's target. Files stay
+            // Replacing a granted directory is also how it could become a link;
+            // see `link_free`. Its rule misses the atomic swap that
+            // renameatx_np(RENAME_SWAP) does, but this one does not. Files stay
             // replaceable, because programs save them by renaming a new copy.
             if !is_deny && path.is_dir() {
                 pins.insert(path.clone());
@@ -98,6 +102,21 @@ fn pinned(policy: &Policy) -> BTreeSet<PathBuf> {
     }
     pins.retain(|path| path.parent().is_some());
     pins
+}
+
+/// List granted paths and their ancestors, where no symlink may be created. The
+/// next launch resolves these paths again, so a planted link would make it grant
+/// the link's target. This also covers granted paths that do not exist yet.
+fn link_free(policy: &Policy) -> BTreeSet<PathBuf> {
+    policy
+        .rules
+        .iter()
+        .filter(|rule| rule.effect != Effect::Deny)
+        .flat_map(|rule| rule.paths())
+        .flat_map(|path| path.ancestors())
+        .filter(|path| path.parent().is_some())
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// Grant a subtree plus the ancestor metadata needed to traverse to that subtree.
@@ -136,7 +155,10 @@ impl Backend for Seatbelt {
             output.push_str("(deny network-outbound (remote unix-socket))\n(deny network-bind network-inbound (local unix-socket))\n");
             if policy.network == Network::Allow {
                 // libSystem resolves names through this one Unix socket.
-                output.push_str("(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n");
+                writeln!(
+                    output,
+                    "(allow network-outbound (remote unix-socket (path-literal \"{RESOLVER_SOCKET}\")))"
+                )?;
             }
             // Retain only directory lookup and online public-trust services.
             output.push_str("(deny mach-lookup (require-not (require-any (global-name \"com.apple.system.opendirectoryd.libinfo\")");
@@ -173,6 +195,15 @@ impl Backend for Seatbelt {
             writeln!(
                 output,
                 "(deny file-write-unlink (literal {}))",
+                quote(&path)?
+            )?;
+        }
+        for path in link_free(policy) {
+            // Applies only to creating or renaming a symlink onto this exact path;
+            // ordinary files and directories can still be saved there.
+            writeln!(
+                output,
+                "(deny file-write-create (require-all (literal {}) (vnode-type SYMLINK)))",
                 quote(&path)?
             )?;
         }

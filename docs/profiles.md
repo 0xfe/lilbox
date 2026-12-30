@@ -230,8 +230,8 @@ Limits:
 - Commands that pi runs can read every kept key. On macOS they can also read the
   logins saved in `~/.pi/agent/auth.json`. Networking is unrestricted.
 - Provider keys are listed by name. `*_API_KEY` would also pass unrelated keys.
-- **macOS:** a hostile program can replace `sessions` or a lock path with a link to a
-  read-only path. The next launch then grants writing there. See
+- **macOS:** a hostile program can swap `models-store.json` for a link to a read-only
+  path. The next launch then grants writing there. See
   [symlinks in granted directories](security.md#symlinks-in-granted-directories).
 - AWS, Cloudflare, and Google service-account credentials are not kept. They usually
   control a whole cloud account.
