@@ -640,3 +640,348 @@ fn environment_answers_show_minimal_repairs_and_overriding_rules() {
     let text = String::from_utf8_lossy(&result.stdout);
     assert!(text.contains("service_ipc = true") && text.contains("keep = [\"SSH_AUTH_SOCK\"]"));
 }
+
+/// Disposable home and profile directory for the override diagnostics.
+struct Overrides {
+    /// Owns the fixture until the last query.
+    _root: tempfile::TempDir,
+    /// Canonical root, which is also the launch directory.
+    base: std::path::PathBuf,
+}
+
+impl Overrides {
+    /// Create denied targets, because Linux ignores denies of absent paths.
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(root.path()).unwrap();
+        for path in ["home/.ssh/keys", "home/.docker/run", "home/vault", "config"] {
+            fs::create_dir_all(base.join(path)).unwrap();
+        }
+        fs::write(base.join("home/.ssh/known_hosts"), "fixture").unwrap();
+        Self { _root: root, base }
+    }
+
+    /// Write one global profile.
+    fn profile(&self, name: &str, body: &str) {
+        let path = self.base.join(format!("config/{name}.toml"));
+        fs::write(path, format!("version = 1\n{body}")).unwrap();
+    }
+
+    /// Run an inspection command and return whether it succeeded with its output.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let output = check_fixture(&self.base).args(args).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(!text.is_empty(), "{errors}");
+        (output.status.success(), text)
+    }
+
+    /// Ask one permission question about a named profile.
+    fn cani(&self, profile: &str, operation: &str, path: &str) -> (bool, String) {
+        self.run(&["-p", profile, "profile", "cani", operation, path])
+    }
+
+    /// Return the only check line that contains every fragment.
+    #[track_caller]
+    fn finding(&self, profile: Option<&str>, fragments: &[&str]) -> String {
+        let selection = profile.map_or(vec![], |name| vec!["-p", name]);
+        let text = self.run(&[&selection[..], &["check"]].concat()).1;
+        let mut lines = text
+            .lines()
+            .filter(|line| fragments.iter().all(|part| line.contains(part)));
+        let line = lines.next();
+        let line = line.unwrap_or_else(|| panic!("no finding with {fragments:?}: {text}"));
+        assert_eq!(lines.next(), None, "ambiguous {fragments:?}: {text}");
+        line.to_owned()
+    }
+}
+
+/// Answers name the deciding rule, and following the advice makes the denial go away.
+#[test]
+fn cani_names_the_rule_and_its_advice_works() {
+    let fixture = Overrides::new();
+    fixture.profile("work", "extends = \"default\"");
+    for (operation, key) in [
+        ("read-path", "allow_read"),
+        ("write-path", "allow_write"),
+        ("execute-path", "allow_read"),
+    ] {
+        fixture.profile("work", "extends = \"default\"");
+        let (allowed, text) = fixture.cani("work", operation, "~/.ssh/known_hosts");
+        assert!(!allowed);
+        let (reason, advice) = text.split_once('\n').unwrap();
+        assert!(reason.contains("filesystem.protect_credentials"), "{text}");
+        assert!(reason.contains("home/.ssh [isolated (embedded)]"), "{text}");
+        assert!(advice.contains("config/work.toml"), "{text}");
+        let lines: Vec<_> = advice.lines().collect();
+        let entry = format!("{key} = [\"~/.ssh/known_hosts\"]");
+        let table = lines.iter().position(|l| *l == "[filesystem.override]");
+        assert_eq!(lines[table.unwrap() + 1], entry);
+        // Paste the suggested lines into the profile and ask again.
+        let pasted = lines[table.unwrap()..].join("\n");
+        fixture.profile("work", &format!("extends = \"default\"\n{pasted}"));
+        let (allowed, text) = fixture.cani("work", operation, "~/.ssh/known_hosts");
+        assert!(allowed, "{text}");
+        assert!(text.contains(&format!("reopened by filesystem.override.{key}")));
+        assert!(text.contains("known_hosts [work], beating"), "{text}");
+        assert!(!fixture.cani("work", operation, "~/.ssh/keys").0);
+    }
+    // An embedded profile cannot be edited, so the advice starts with a child.
+    let text = fixture.cani("default", "read-path", "~/.ssh/keys").1;
+    assert!(text.contains("lilbox init --project --extends default"));
+    assert!(text.contains("Add this to .lilbox/profile.toml"), "{text}");
+}
+
+/// Never suggest an override that validation or precedence would reject.
+#[test]
+#[cfg(unix)]
+fn cani_does_not_advise_impossible_overrides() {
+    let fixture = Overrides::new();
+    let body = "extends = \"default\"\n[filesystem]\ndeny = [\"~/vault\"]";
+    fixture.profile("work", body);
+    let config = fixture.base.join("config/work.toml");
+    let (allowed, text) = fixture.cani("work", "read-path", config.to_str().unwrap());
+    assert!(!allowed);
+    assert!(text.contains("denied by configuration"), "{text}");
+    assert!(text.contains("cannot be overridden"), "{text}");
+    assert!(!text.contains("[filesystem.override]"), "{text}");
+    // The same profile denies exactly this path, but may reopen something below it.
+    let text = fixture.cani("work", "read-path", "~/vault").1;
+    assert!(text.contains("profile work itself denies exactly this path"));
+    assert!(!text.contains("[filesystem.override]"), "{text}");
+    let text = fixture.cani("work", "read-path", "~/vault/open").1;
+    assert!(text.contains("allow_read = [\"~/vault/open\"]"), "{text}");
+    // Through a link, advise the denied path itself; the link's name would be inert.
+    let link = fixture.base.join("link");
+    std::os::unix::fs::symlink(fixture.base.join("home/.ssh"), link).unwrap();
+    let text = fixture.cani("work", "read-path", "link/keys").1;
+    assert!(text.contains("leads through a symlink"), "{text}");
+    assert!(text.contains("allow_read = [\"~/.ssh/keys\"]"), "{text}");
+}
+
+/// Networking, service IPC, path denies, and overrides give distinct socket answers.
+#[test]
+fn cani_connect_socket_distinguishes_each_restriction() {
+    let fixture = Overrides::new();
+    let docker = "~/.docker/run/docker.sock";
+    let open = "[filesystem.override]\nallow_sockets = [\"~/.docker/run\"]";
+    let ask = |body: &str, path: &str| {
+        fixture.profile("s", body);
+        fixture.cani("s", "connect-socket", path)
+    };
+    let (allowed, text) = ask("network = \"deny\"", docker);
+    assert!(!allowed && text.contains("network = \"deny\" [s] blocks every socket"));
+    assert!(text.contains("network = \"allow\"") && !text.contains("allow_sockets"));
+
+    // Service IPC is on in custom open profiles; only the path deny matters.
+    let (allowed, text) = ask("mode = \"open\"", docker);
+    assert!(!allowed && text.contains("denied by filesystem.protect_credentials"));
+    assert!(text.contains(&format!("allow_sockets = [\"{docker}\"]")));
+    let (allowed, text) = ask(&format!("mode = \"open\"\n{open}"), docker);
+    assert!(allowed, "{text}");
+    assert!(text.contains("reopened by filesystem.override.allow_sockets"));
+    let (allowed, text) = ask("mode = \"open\"", "~/other.sock");
+    assert!(
+        allowed && text.contains("runtime.service_ipc = true"),
+        "{text}"
+    );
+
+    // A socket override makes the path readable on Linux only.
+    let read = |path| fixture.cani("s", "read-path", path).0;
+    ask(&format!("mode = \"open\"\n{open}"), docker);
+    assert_eq!(read(docker), cfg!(target_os = "linux"));
+    assert!(!fixture.cani("s", "write-path", docker).0);
+
+    let closed = "mode = \"closed\"\nnetwork = \"allow\"\n[runtime]\nbasic = true";
+    let (allowed, text) = ask(closed, "~/other.sock");
+    if cfg!(target_os = "linux") {
+        // An ungranted socket is invisible, so an ordinary grant is the repair.
+        assert!(
+            !allowed && text.contains("path visibility decides"),
+            "{text}"
+        );
+        assert!(text.contains("[filesystem]\nallow_read = [\"~/other.sock\"]"));
+    } else {
+        assert!(allowed && text.contains("sockets need no filesystem grant"));
+    }
+
+    let quiet = "mode = \"open\"\n[runtime]\nservice_ipc = false";
+    let (allowed, text) = ask(quiet, "~/other.sock");
+    assert!(!allowed && text.contains("runtime.service_ipc = false [s]"));
+    if cfg!(target_os = "linux") {
+        assert!(text.contains("seccomp") && text.contains("service_ipc = true"));
+        assert!(!text.contains("allow_sockets"), "{text}");
+    } else {
+        assert!(
+            text.contains("allow_sockets = [\"~/other.sock\"]"),
+            "{text}"
+        );
+        let (allowed, text) = ask(&format!("{quiet}\n{open}"), docker);
+        assert!(allowed, "{text}");
+        assert!(text.contains("and runtime.service_ipc = false"), "{text}");
+    }
+    #[cfg(target_os = "macos")]
+    assert!(
+        fixture
+            .cani("s", "connect-socket", "/private/var/run/mDNSResponder")
+            .0
+    );
+}
+
+/// Every override gets one finding that says what it reopens or why it cannot.
+#[test]
+#[cfg(unix)]
+fn check_explains_winning_and_inactive_overrides() {
+    let fixture = Overrides::new();
+    fixture.profile(
+        "base",
+        "extends = \"default\"\n[runtime]\nservice_ipc = true\n[filesystem.override]\nallow_read = [\"~/.ssh/known_hosts\"]\nallow_sockets = [\"~/.docker/run\"]",
+    );
+    let read = "filesystem.override.allow_read";
+    let socket = "filesystem.override.allow_sockets";
+    let line = fixture.finding(Some("base"), &[read]);
+    assert!(line.contains("info") && line.contains("known_hosts [base] reopens this path"));
+    assert!(line.contains("beating deny filesystem.protect_credentials"));
+    assert!(line.contains("home/.ssh [isolated (embedded)]"), "{line}");
+    let line = fixture.finding(Some("base"), &[socket]);
+    assert!(line.contains("info") && line.contains("home/.docker/run"));
+
+    // A later profile may tighten each kind of override without a keyword.
+    fixture.profile(
+        "later",
+        "extends = \"base\"\n[filesystem]\ndeny = [\"~/.ssh\"]\n[runtime]\nservice_ipc = false",
+    );
+    let line = fixture.finding(Some("later"), &[read]);
+    assert!(line.contains("warning") && line.contains("is inactive: deny filesystem.deny"));
+    assert!(line.contains("[later] wins") && line.contains("applied later"));
+    let line = fixture.finding(Some("later"), &[socket]);
+    assert!(line.contains("warning") && line.contains("runtime.service_ipc = false [later]"));
+    fixture.profile("offline", "extends = \"base\"\nnetwork = \"deny\"");
+    let line = fixture.finding(Some("offline"), &[socket]);
+    assert!(line.contains("warning") && line.contains("network = \"deny\" [offline]"));
+
+    // Repeating the exception later leaves nothing to fix in the earlier one.
+    fixture.profile(
+        "again",
+        "extends = \"later\"\n[filesystem.override]\nallow_read = [\"~/.ssh/known_hosts\"]",
+    );
+    let line = fixture.finding(Some("again"), &[read]);
+    assert!(line.contains("info") && line.contains("[again] reopens"));
+
+    // A target replaced by a link is inert, and check does not suggest following it.
+    let target = fixture.base.join("home/.ssh/known_hosts");
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(fixture.base.join("home/vault"), &target).unwrap();
+    let line = fixture.finding(Some("base"), &[read]);
+    assert!(line.contains("warning") && line.contains("a symlink moves it out"));
+    assert!(line.contains("home/vault"), "{line}");
+}
+
+/// Exceptions supplied by a repository deserve a review, unlike the user's own.
+#[test]
+fn check_warns_about_overrides_from_the_project_profile() {
+    let fixture = Overrides::new();
+    let read = "[filesystem.override]\nallow_read = [\"~/.ssh/known_hosts\"]";
+    // A global profile that is merely named local is the user's own file.
+    fixture.profile("local", &format!("extends = \"default\"\n{read}"));
+    let override_field = "filesystem.override.allow_read";
+    let line = fixture.finding(Some("local"), &[override_field]);
+    assert!(line.contains("info"), "{line}");
+    fs::create_dir(fixture.base.join(".lilbox")).unwrap();
+    let project = fixture.base.join(".lilbox/profile.toml");
+    fs::write(
+        &project,
+        format!("version = 1\nextends = \"default\"\n{read}"),
+    )
+    .unwrap();
+    let selected = "[.lilbox/profile.toml]";
+    let line = fixture.finding(None, &[selected, override_field]);
+    assert!(line.contains("warning") && line.contains("review it"));
+    assert!(line.contains("reopens this path"), "{line}");
+}
+
+/// A blocked grant stays a warning. It suggests an override only for the path that the
+/// user wrote, never for a target that a sandboxed program chose with a symlink.
+#[test]
+#[cfg(unix)]
+fn check_suggests_overrides_for_blocked_grants_only_when_safe() {
+    let fixture = Overrides::new();
+    let body = "extends = \"default\"\n[filesystem]\nallow_read = [\"~/.ssh/keys\"]\nallow_write = [\"shared\"]";
+    fixture.profile("work", body);
+    let shared = fixture.base.join("shared");
+    std::os::unix::fs::symlink(fixture.base.join("home/.ssh"), &shared).unwrap();
+    assert!(fixture.run(&["-p", "work", "check"]).0);
+    let line = fixture.finding(Some("work"), &["filesystem.allow_read", "blocked by deny"]);
+    assert!(line.contains("warning"));
+    assert!(line.contains("[filesystem.override] allow_read = [\"~/.ssh/keys\"]"));
+    let line = fixture.finding(Some("work"), &["filesystem.allow_write", "blocked by deny"]);
+    assert!(line.contains("warning") && line.contains("review who created the link"));
+    assert!(!line.contains("filesystem.override"), "{line}");
+}
+
+/// Override lists get the same per-entry syntax errors as the ordinary lists.
+#[test]
+fn check_validates_override_path_syntax_by_index() {
+    let fixture = Overrides::new();
+    fixture.profile(
+        "bad",
+        "[filesystem.override]\nallow_read = [\"~/.ssh\", \"../up\"]\nallow_write = [\"${NOPE}/x\"]\nallow_sockets = [\"~someone/x\"]",
+    );
+    assert!(!fixture.run(&["-p", "bad", "check"]).0);
+    for entry in ["allow_read[1]", "allow_write[0]", "allow_sockets[0]"] {
+        let field = format!("filesystem.override.{entry}");
+        assert!(fixture.finding(Some("bad"), &[&field]).contains("error"));
+    }
+}
+
+/// Linux mounts only what exists at startup, so an absent target stays denied.
+#[test]
+fn absent_override_targets_are_reported_on_linux() {
+    let fixture = Overrides::new();
+    fixture.profile(
+        "work",
+        "extends = \"default\"\n[filesystem.override]\nallow_read = [\"~/.ssh/absent\"]",
+    );
+    let line = fixture.finding(Some("work"), &["filesystem.override.allow_read"]);
+    let (allowed, text) = fixture.cani("work", "read-path", "~/.ssh/absent");
+    if cfg!(target_os = "linux") {
+        assert!(line.contains("warning") && line.contains("stays denied"));
+        // With the denied directory absent as well, neither rule applies.
+        fs::remove_dir_all(fixture.base.join("home/.ssh")).unwrap();
+        let line = fixture.finding(Some("work"), &["filesystem.override.allow_read"]);
+        assert!(line.contains("warning") && line.contains("both rules are ignored"));
+        assert!(!allowed && text.contains("denied by") && text.contains("before launching"));
+    } else {
+        assert!(line.contains("info") && allowed, "{line} {text}");
+    }
+}
+
+/// Every override list appears, with the profile that introduced each entry.
+#[test]
+fn profile_show_lists_overrides_with_origins() {
+    let fixture = Overrides::new();
+    fixture.profile(
+        "base",
+        "extends = \"default\"\n[runtime]\nservice_ipc = true\n[filesystem.override]\nallow_read = [\"~/.ssh/known_hosts\"]",
+    );
+    fixture.profile(
+        "work",
+        "extends = \"base\"\n[filesystem.override]\nallow_write = [\"~/.ssh/keys\"]\nallow_sockets = [\"~/.docker/run\"]",
+    );
+    let show = ["-p", "work", "profile", "show", "--all", "--origins"];
+    let (_, text) = fixture.run(&show);
+    for (list, entry) in [
+        ("allow_read", ".ssh/known_hosts  [base]"),
+        ("allow_write", ".ssh/keys  [work]"),
+        ("allow_sockets", ".docker/run  [work]"),
+    ] {
+        let label = format!("filesystem.override.{list} (1):");
+        let mut lines = text.lines().skip_while(|line| !line.contains(&label));
+        assert!(lines.next().is_some(), "{label}: {text}");
+        assert!(lines.next().unwrap().ends_with(entry), "{text}");
+    }
+    // Implicit rules still name the setting that produced them.
+    assert!(text.contains("home/.ssh  [filesystem.protect_credentials: isolated (embedded)]"));
+    assert!(text.contains("config  [mandatory configuration protection]"));
+    assert!(text.contains("[runtime.temporary_directory: isolated (embedded)]"));
+}

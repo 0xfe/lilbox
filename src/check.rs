@@ -4,11 +4,16 @@ use crate::{
     backend, config,
     config::{Mode, Network},
     environment,
+    inspect::{access_key, describe, override_path, toml_path},
     policy::{ContextPaths, Policy, resolve_path},
-    rules::Effect,
+    rules::{Access, Effect, Rule},
 };
 use anyhow::{Context, Result};
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 /// Diagnostic level; warnings affect the exit status only in strict mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,11 +246,7 @@ pub fn analyze_with_options(
         // resolution, which returns on its first error during an actual launch.
         let profile = &loaded.profile;
         let mut paths_valid = true;
-        for (field, values) in [
-            ("filesystem.allow_read", &profile.filesystem.allow_read),
-            ("filesystem.allow_write", &profile.filesystem.allow_write),
-            ("filesystem.deny", &profile.filesystem.deny),
-        ] {
+        for (field, values, _) in profile.filesystem.rules() {
             for (index, value) in values.iter().enumerate() {
                 if let Err(error) = resolve_path(value, paths) {
                     paths_valid = false;
@@ -276,7 +277,9 @@ pub fn analyze_with_options(
             "effective: mode={:?}, network={:?}, environment.inherit={}, protect_credentials={}, runtime.basic={}, temporary_directory={}",
             profile.mode, policy.network, profile.environment.inherit.unwrap_or(profile.mode == Mode::Open),
             profile.filesystem.protect_credentials, profile.runtime.basic, profile.runtime.temporary_directory));
-        check_filesystem(&mut report, &name, profile, paths, &policy);
+        check_grants(&mut report, &name, &loaded, paths, &policy);
+        check_overrides(&mut report, &name, &loaded, paths, &policy);
+        check_launch_paths(&mut report, &name, profile, paths, &policy);
         if profile.mode == Mode::Open
             && policy.network == Network::Allow
             && profile.environment.inherit.unwrap_or(true)
@@ -345,80 +348,248 @@ pub fn analyze_with_options(
     Ok(report)
 }
 
-/// Explain deny/grant overlaps and inaccessible launch paths without rewriting rules.
-fn check_filesystem(
+/// Both spellings of a rule's own path, as a query for `Policy::verdict`.
+fn aliases(rule: &Rule) -> BTreeSet<PathBuf> {
+    rule.paths().into_iter().cloned().collect()
+}
+
+/// Explain ordinary grants that a deny blocks or narrows, without rewriting rules.
+/// A blocked grant stays a warning: were it an error, a sandboxed program could stop
+/// the next launch by replacing a granted directory with a symlink to a denied one.
+fn check_grants(
+    report: &mut Report,
+    name: &str,
+    loaded: &config::LoadedProfile,
+    paths: &ContextPaths,
+    policy: &Policy,
+) {
+    let mut seen = BTreeSet::new();
+    for rule in &policy.rules {
+        let Effect::Allow(access) = rule.effect else {
+            continue;
+        };
+        // Scratch is checked separately; a repeated parent entry adds nothing.
+        if rule.field == "runtime.temporary_directory" || !seen.insert((rule.field, &rule.written))
+        {
+            continue;
+        }
+        let verdict = policy.verdict(&aliases(rule), access);
+        if let Some(deny) = verdict.rule.filter(|_| !verdict.allowed) {
+            let repair = grant_repair(loaded, policy, paths, rule, access);
+            report.add(
+                Severity::Warning,
+                name,
+                format!(
+                    "{} is blocked by deny {}; deny wins. {repair}",
+                    describe(rule),
+                    describe(deny)
+                ),
+            );
+        } else {
+            report_exclusions(report, name, policy, rule);
+        }
+        let broad = [Path::new("/"), Path::new("/System")];
+        if policy.mode == Mode::Closed && broad.contains(&rule.resolved.as_path()) {
+            report.add(
+                Severity::Warning,
+                name,
+                format!(
+                    "{} exposes broad filesystem trees, including the macOS data volume",
+                    describe(rule)
+                ),
+            );
+        }
+    }
+}
+
+/// Mention denies below an effective grant, which keep their own subtrees closed.
+fn report_exclusions(report: &mut Report, name: &str, policy: &Policy, rule: &Rule) {
+    let count = policy
+        .denies()
+        .filter(|deny| deny.resolved != rule.resolved && deny.resolved.starts_with(&rule.resolved))
+        .map(|deny| &deny.resolved)
+        .collect::<BTreeSet<_>>()
+        .len();
+    if count > 0 {
+        report.add(
+            Severity::Info,
+            name,
+            format!(
+                "{} has {count} denied path(s) below it; these exclusions and ancestor rename restrictions remain effective",
+                describe(rule)
+            ),
+        );
+    }
+}
+
+/// Suggest the override that a blocked grant would need. When only a symlink leads
+/// into the deny, suggest reviewing it instead: a sandboxed program may have planted
+/// the link, and following such advice would open the path it chose.
+fn grant_repair(
+    loaded: &config::LoadedProfile,
+    policy: &Policy,
+    paths: &ContextPaths,
+    rule: &Rule,
+    access: Access,
+) -> String {
+    match override_path(loaded, policy, &rule.written, access) {
+        Ok(path) if path == rule.written => format!(
+            "Remove this entry, or reopen the path with [filesystem.override] {} = [{}]",
+            access_key(access),
+            toml_path(&path, paths)
+        ),
+        Ok(_) => format!(
+            "It reaches the denied path {} only through a symlink; review who created the link",
+            rule.resolved.display()
+        ),
+        Err(obstacle) => format!("Remove this entry: {obstacle}"),
+    }
+}
+
+/// Report what each override achieves, or why it is inactive.
+fn check_overrides(
+    report: &mut Report,
+    name: &str,
+    loaded: &config::LoadedProfile,
+    paths: &ContextPaths,
+    policy: &Policy,
+) {
+    // A repository can carry the project profile, so its exceptions need a review.
+    let project = loaded.sources.last() == Some(&paths.cwd.join(".lilbox/profile.toml"));
+    let mut seen = BTreeSet::new();
+    for rule in policy.overrides() {
+        let Effect::Override(access) = rule.effect else {
+            continue;
+        };
+        if cfg!(target_os = "linux") && !rule.resolved.exists() {
+            // An absent deny is ignored too, and then there is nothing to reopen.
+            let own = aliases(rule);
+            let outcome = if policy.denies().any(|deny| deny.matches(&own)) {
+                "so Linux cannot reopen it and it stays denied in this run. Create it before launching"
+            } else {
+                "and neither does the denied path, so both rules are ignored in this run"
+            };
+            let message = format!("{} does not exist at startup, {outcome}", describe(rule));
+            report.add(Severity::Warning, name, message);
+            continue;
+        }
+        if let Some(reason) = inactive(loaded, policy, rule) {
+            // A later profile may repeat the exception, which leaves nothing to fix.
+            if !policy.verdict(&aliases(rule), access).allowed {
+                report.add(
+                    Severity::Warning,
+                    name,
+                    format!("{} is inactive: {reason}", describe(rule)),
+                );
+            }
+            continue;
+        }
+        // Linux refuses to launch this combination; rendering reports that error.
+        if cfg!(target_os = "linux") && access == Access::Socket && !policy.service_ipc {
+            continue;
+        }
+        let local = project && rule.layer == loaded.documents.len();
+        if !seen.insert((rule.field, &rule.written, local)) {
+            continue;
+        }
+        let effect = achievement(loaded, policy, rule);
+        if local {
+            report.add(Severity::Warning, name, format!("{} {effect}. This comes from the project file .lilbox/profile.toml, which a repository can supply; review it", describe(rule)));
+        } else {
+            report.add(Severity::Info, name, format!("{} {effect}", describe(rule)));
+        }
+        report_exclusions(report, name, policy, rule);
+    }
+}
+
+/// Explain why an override has no effect, or return None when it applies.
+fn inactive(loaded: &config::LoadedProfile, policy: &Policy, rule: &Rule) -> Option<String> {
+    if rule.escapes(&policy.rules) {
+        return Some(format!(
+            "a symlink moves it out of the denied path it is written in, to {}. Nothing is reopened; review who created the link",
+            rule.resolved.display()
+        ));
+    }
+    let own = aliases(rule);
+    // Report the latest deny, because an override must beat all of them.
+    let unbeaten = policy
+        .denies()
+        .filter(|deny| deny.matches(&own) && !rule.beats(deny))
+        .max_by_key(|deny| (deny.locked, deny.layer));
+    if let Some(deny) = unbeaten {
+        let cause = if deny.locked {
+            "lilbox configuration cannot be overridden"
+        } else if deny.layer > rule.layer {
+            "that profile is applied later. Repeat the override in a child of that profile to reopen it"
+        } else {
+            "the override is not written inside that deny; a symlink connects them"
+        };
+        return Some(format!("deny {} wins, because {cause}", describe(deny)));
+    }
+    if rule.effect == Effect::Override(Access::Socket) && !policy.socket_override_applies(rule) {
+        return Some(if policy.network == Network::Deny {
+            format!(
+                "network = \"deny\" [{}] blocks every socket",
+                loaded.origin("network", None)
+            )
+        } else {
+            format!(
+                "runtime.service_ipc = false [{}] is applied later and closes Unix sockets",
+                loaded.origin("runtime.service_ipc", None)
+            )
+        });
+    }
+    None
+}
+
+/// Say what an effective override opens and which restriction it beats.
+fn achievement(loaded: &config::LoadedProfile, policy: &Policy, rule: &Rule) -> String {
+    let own = aliases(rule);
+    let mut beaten: Vec<_> = policy
+        .denies()
+        .filter(|deny| deny.matches(&own) && rule.beats(deny))
+        .map(|deny| format!("deny {}", describe(deny)))
+        .collect();
+    if rule.effect == Effect::Override(Access::Socket) && !policy.service_ipc {
+        beaten.push(format!(
+            "runtime.service_ipc = false [{}]",
+            loaded.origin("runtime.service_ipc", None)
+        ));
+    }
+    if beaten.is_empty() {
+        // Disabled credential protection or an absent Linux deny leaves no conflict.
+        "acts as an ordinary grant, because no active deny covers it".into()
+    } else {
+        format!("reopens this path, beating {}", beaten.join(" and "))
+    }
+}
+
+/// Warn when the working or scratch directory is itself denied.
+fn check_launch_paths(
     report: &mut Report,
     name: &str,
     profile: &config::Profile,
     paths: &ContextPaths,
     policy: &Policy,
 ) {
-    for (field, grants) in [
-        ("filesystem.allow_read", &profile.filesystem.allow_read),
-        ("filesystem.allow_write", &profile.filesystem.allow_write),
-    ] {
-        for grant in grants {
-            let aliases = match resolve_path(grant, paths) {
-                Ok(aliases) => aliases,
-                Err(error) => {
-                    report.add(
-                        Severity::Error,
-                        name,
-                        format!("{field}: path changed during check: {error:#}"),
-                    );
-                    continue;
-                }
-            };
-            if let Some(deny) = policy
-                .paths(Effect::Deny)
-                .iter()
-                .find(|deny| aliases.iter().any(|p| p.starts_with(deny)))
-            {
-                report.add(Severity::Warning, name, format!("{field} {grant:?} is blocked by deny {}; deny wins, remove the grant or revise its source restriction", deny.display()));
-            } else {
-                let count = policy
-                    .paths(Effect::Deny)
-                    .iter()
-                    .filter(|deny| aliases.iter().any(|p| deny.starts_with(p)))
-                    .count();
-                if count > 0 {
-                    report.add(Severity::Info, name, format!("{field} {grant:?} has {count} denied path(s)/aliases below it; these exclusions and ancestor rename restrictions remain effective"));
-                }
-            }
-            if aliases
-                .iter()
-                .any(|p| p == Path::new("/") || p == Path::new("/System"))
-                && profile.mode == Mode::Closed
-            {
-                report.add(Severity::Warning, name, format!("{field} {grant:?} exposes broad filesystem trees, including the macOS data volume"));
-            }
-        }
+    let mut required = vec![("current directory", &paths.cwd, Access::Read)];
+    if profile.runtime.temporary_directory {
+        required.push(("temporary directory", &paths.temporary, Access::Write));
     }
-    for (label, path, required) in [
-        ("current directory", &paths.cwd, true),
-        (
-            "temporary directory",
-            &paths.temporary,
-            profile.runtime.temporary_directory,
-        ),
-    ] {
-        if required {
-            if let Ok(aliases) = crate::policy::path_aliases(path) {
-                if let Some(deny) = policy
-                    .paths(Effect::Deny)
-                    .iter()
-                    .find(|d| aliases.iter().any(|p| p.starts_with(d)))
-                {
-                    report.add(
-                        Severity::Warning,
-                        name,
-                        format!(
-                            "{label} is blocked by deny {}; commands may fail",
-                            deny.display()
-                        ),
-                    );
-                }
-            }
+    for (label, path, access) in required {
+        let Ok(spellings) = crate::policy::path_aliases(path) else {
+            continue;
+        };
+        let verdict = policy.verdict(&spellings, access);
+        if let Some(deny) = verdict.rule.filter(|_| !verdict.allowed) {
+            report.add(
+                Severity::Warning,
+                name,
+                format!(
+                    "{label} is blocked by deny {}; commands may fail",
+                    describe(deny)
+                ),
+            );
         }
     }
 }

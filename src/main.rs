@@ -48,7 +48,7 @@ struct Cli {
 // Built-in actions coexist with external subcommands such as `lilbox codex`.
 #[derive(Subcommand, Debug)]
 enum Action {
-    /// Diagnose sandbox startup, executable discovery, and selected configuration
+    /// Diagnose sandbox startup, name lookup, executable discovery, and configuration
     Doctor {
         /// Executable to locate and check (defaults to $SHELL or /bin/sh); never runs it
         program: Option<OsString>,
@@ -123,7 +123,7 @@ enum ProfileAction {
         /// Operation to evaluate
         #[arg(value_enum)]
         capability: inspect::Capability,
-        /// Path or environment name; network takes no argument
+        /// Path, socket path, or environment name; network takes no argument
         argument: Option<String>,
     },
 }
