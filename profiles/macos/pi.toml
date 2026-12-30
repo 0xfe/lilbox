@@ -56,3 +56,8 @@ keep = [
 # Not kept: AWS, Cloudflare, and Google service-account credentials, which usually
 # control a whole cloud account. Add them by name in a child profile if you need them.
 # "*_API_KEY" is shorter, but also passes every unrelated key that you export.
+
+[runtime]
+# Copying from pi, and pasting images into it. Commands that pi runs can then read
+# whatever you copied, including passwords. Set to false in a child to close it.
+clipboard = true

@@ -193,6 +193,9 @@ pub struct Runtime {
     pub service_ipc: bool,
     /// Permit macOS security/keychain services; disabling can break native TLS.
     pub keychain: bool,
+    /// Permit reading and changing the desktop clipboard. When omitted, it is open
+    /// only in open mode with service IPC. See `Policy::clipboard`.
+    pub clipboard: Option<bool>,
 }
 
 impl Default for Runtime {
@@ -204,6 +207,7 @@ impl Default for Runtime {
             temp_dir: "auto".into(),
             service_ipc: true,
             keychain: true,
+            clipboard: None,
         }
     }
 }
@@ -314,6 +318,7 @@ impl LoadedProfile {
                 filesystem: own.filesystem,
                 sets_network: own.network.is_some(),
                 sets_service_ipc: sets("runtime", "service_ipc"),
+                sets_clipboard: sets("runtime", "clipboard"),
             });
         }
         let credentials = self.origin("filesystem.protect_credentials", None);

@@ -49,6 +49,8 @@ keep = [
 # control a whole cloud account. Add them by name in a child profile if you need them.
 # "*_API_KEY" is shorter, but also passes every unrelated key that you export.
 
+# No runtime.clipboard here: on Linux it would need all desktop access. Pi copies through
+# the terminal instead (OSC 52), which most terminals support. Pasting images fails.
 [environment.set]
 # Pi expands "~" itself.
 PI_CODING_AGENT_DIR = "~/.pi/lilbox"

@@ -440,6 +440,53 @@ sys.exit(os.waitstatus_to_exitcode(status))
     }
 }
 
+/// Linux cannot separate the clipboard from other desktop access, so it must refuse
+/// requests to do so, and accept profiles that do not ask for it.
+#[test]
+#[ignore = "requires Linux bubblewrap and user namespaces; run just test-sandbox"]
+fn separate_clipboard_settings_are_refused() {
+    let f = Fixture::new();
+    for (name, body, expected) in [
+        (
+            "alone",
+            "extends='default'\n[runtime]\nclipboard=true",
+            Some("runtime.clipboard = true needs"),
+        ),
+        (
+            "blocked",
+            "extends='permissive'\n[runtime]\nclipboard=false",
+            Some("cannot be enforced on Linux"),
+        ),
+        (
+            "quiet",
+            "extends='permissive'\n[runtime]\nservice_ipc=false",
+            None,
+        ),
+        (
+            "both",
+            "extends='default'\n[runtime]\nservice_ipc=true\nclipboard=true",
+            None,
+        ),
+        (
+            "unset",
+            "extends='default'\n[runtime]\nservice_ipc=true",
+            None,
+        ),
+        ("shared", "extends='permissive'", None),
+    ] {
+        f.profile(name, &format!("version=1\n{body}"));
+        let output = f.run(name, &["/bin/echo", "launched"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.success(),
+            expected.is_none(),
+            "{name}: {error}"
+        );
+        assert!(error.contains(expected.unwrap_or("")), "{name}: {error}");
+        assert_eq!(output.stdout.is_empty(), expected.is_some(), "{name}");
+    }
+}
+
 #[path = "support/gate.rs"]
 mod gate;
 #[path = "support/hardening.rs"]

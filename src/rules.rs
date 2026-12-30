@@ -366,6 +366,34 @@ mod tests {
             .allowed
     }
 
+    /// The clipboard follows the same layering as sockets, and stays closed by default
+    /// wherever services are restricted.
+    #[test]
+    fn a_later_service_restriction_closes_the_clipboard() {
+        let root = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(root.path()).unwrap();
+        let open = "[runtime]\nclipboard = true";
+        let quiet = "[runtime]\nservice_ipc = false";
+        for (bodies, expected) in [
+            (&["mode = \"open\""][..], true),
+            (&["mode = \"closed\""], false),
+            (&["mode = \"open\"", quiet], false),
+            (&["mode = \"open\"", "[runtime]\nclipboard = false"], false),
+            (&["mode = \"closed\"", quiet, open], true),
+            (&["mode = \"open\"", open, quiet], false),
+            (
+                &[
+                    "mode = \"open\"",
+                    "[runtime]\nservice_ipc = false\nclipboard = true",
+                ],
+                true,
+            ),
+        ] {
+            let policy = resolve(&home, bodies).unwrap();
+            assert_eq!(policy.clipboard, expected, "{bodies:?}");
+        }
+    }
+
     /// Both conditions are required: as specific, and from the same or a later profile.
     #[test]
     fn overrides_need_specificity_and_layer() {

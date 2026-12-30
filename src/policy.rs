@@ -114,6 +114,11 @@ pub struct Policy {
     pub service_ipc_layer: usize,
     /// Whether macOS security/keychain services may be reached.
     pub keychain: bool,
+    /// Whether the desktop clipboard may be read and changed.
+    pub clipboard: bool,
+    /// Whether a profile asked for `clipboard` explicitly. Linux cannot separate it
+    /// from other desktop access, so it rejects requests that it cannot honor.
+    pub clipboard_explicit: bool,
     /// Mount a fresh Linux tmpfs here; no host directory is created or reused.
     pub temporary_tmpfs: Option<PathBuf>,
 }
@@ -179,6 +184,7 @@ impl Policy {
             filesystem: profile.filesystem.clone(),
             sets_network: profile.network.is_some(),
             sets_service_ipc: true,
+            sets_clipboard: profile.runtime.clipboard.is_some(),
         };
         Self::resolve_layers(profile, &[layer], ("built-in", "built-in"), paths)
     }
@@ -208,6 +214,15 @@ impl Policy {
             service_ipc: profile.runtime.service_ipc,
             service_ipc_layer: last(|l| l.sets_service_ipc),
             keychain: profile.runtime.keychain,
+            // As with sockets, a later profile's `service_ipc = false` closes it.
+            clipboard: match profile.runtime.clipboard {
+                Some(open) => {
+                    open && (profile.runtime.service_ipc
+                        || last(|l| l.sets_clipboard) >= last(|l| l.sets_service_ipc))
+                }
+                None => profile.mode == Mode::Open && profile.runtime.service_ipc,
+            },
+            clipboard_explicit: profile.runtime.clipboard.is_some(),
             temporary_tmpfs: None,
         };
         for (index, layer) in layers.iter().enumerate() {
@@ -287,6 +302,8 @@ pub struct Layer {
     pub sets_network: bool,
     /// Whether this profile sets `runtime.service_ipc` explicitly.
     pub sets_service_ipc: bool,
+    /// Whether this profile sets `runtime.clipboard` explicitly.
+    pub sets_clipboard: bool,
 }
 
 /// Resolve one expanded path into a rule, following existing symlinks.

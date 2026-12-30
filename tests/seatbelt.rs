@@ -548,6 +548,55 @@ fn interactive_shell_retains_a_terminal_in_both_modes() {
     }
 }
 
+/// Only profiles that open the clipboard can read or change it. The test uses the
+/// rarely used ruler clipboard, never the one that holds what the user copied.
+#[test]
+#[ignore = "requires native Seatbelt; run just test-sandbox"]
+fn clipboard_access_follows_the_profile() {
+    let f = Fixture::new();
+    f.profile(
+        "quiet",
+        "version=1\nextends='permissive'\n[runtime]\nservice_ipc=false",
+    );
+    f.profile(
+        "no_clipboard",
+        "version=1\nextends='permissive'\n[runtime]\nclipboard=false",
+    );
+    f.profile(
+        "reopened",
+        "version=1\nextends='default'\n[runtime]\nclipboard=true",
+    );
+    // pbpaste reports success even when it is refused, so compare the text.
+    let paste = ["/usr/bin/pbpaste", "-pboard", "ruler"];
+    for (profile, open) in [
+        ("permissive", true),
+        ("pi", true),
+        ("reopened", true),
+        ("default", false),
+        ("isolated", false),
+        ("quiet", false),
+        ("no_clipboard", false),
+    ] {
+        let text = format!("lilbox-{profile}");
+        let host = |text: &str| {
+            let script = "printf %s \"$1\" | /usr/bin/pbcopy -pboard ruler";
+            let status = Command::new("/bin/sh")
+                .args(["-c", script, "sh", text])
+                .status()
+                .unwrap();
+            assert!(status.success(), "host clipboard failed");
+        };
+        host(&text);
+        let read = f.run(profile, &paste);
+        assert_eq!(read.stdout == text.as_bytes(), open, "{profile}: {read:?}");
+        let script = "printf changed | /usr/bin/pbcopy -pboard ruler";
+        f.run(profile, &["/bin/sh", "-c", script]);
+        let now = Command::new(paste[0]).args(&paste[1..]).output().unwrap();
+        assert_eq!(now.stdout == b"changed", open, "{profile}: {now:?}");
+        host("");
+    }
+}
+
 /// Compare native public-root discovery with the host while retaining keychain-file denial.
 #[test]
 #[ignore = "requires a host that permits sandbox-exec; run just test-sandbox"]

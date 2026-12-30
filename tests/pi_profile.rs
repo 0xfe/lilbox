@@ -45,6 +45,8 @@ fn pi_startup_files_are_read_only_and_state_is_writable() {
     assert_eq!(loaded.chain, ["isolated", "pi"]);
     assert_eq!(policy.network, Network::Allow);
     assert!(!policy.service_ipc);
+    // Linux could only open the clipboard together with all other desktop access.
+    assert_eq!(policy.clipboard, cfg!(target_os = "macos"));
     let allows = |path: PathBuf, access| policy.verdict(&BTreeSet::from([path]), access).allowed;
     let agent = paths.home.join(".pi/agent");
     for name in PROTECTED {

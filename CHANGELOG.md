@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add `runtime.clipboard`, which opens or closes the desktop clipboard. It is on in
+  `permissive`, as before, and now in `pi` on macOS, where copying failed with
+  "Clipboard unavailable". Programs in these profiles can read what you copied.
+  Linux cannot separate the clipboard from other desktop access and refuses to try.
+
 ## 0.5.0 — 2026-12-30
 
 - Add `[filesystem.override]` with `allow_read`, `allow_write`, and `allow_sockets`

@@ -257,6 +257,18 @@ fn arguments(
             "runtime.keychain=false is macOS-only; Linux service IPC is controlled by runtime.service_ipc"
         );
     }
+    // Linux desktops offer the clipboard through the display socket only, which
+    // X11 programs can also use to watch and control other windows.
+    if policy.clipboard && !policy.service_ipc {
+        bail!(
+            "runtime.clipboard = true needs runtime.service_ipc = true on Linux, where the clipboard cannot be separated from other desktop access; many terminals can copy without it (OSC 52)"
+        );
+    }
+    if policy.clipboard_explicit && !policy.clipboard && policy.service_ipc {
+        bail!(
+            "runtime.clipboard = false cannot be enforced on Linux while runtime.service_ipc = true; set runtime.service_ipc = false, or remove runtime.clipboard"
+        );
+    }
     if unix == UnixSockets::Gated {
         gate::check_kernel()?;
     }

@@ -238,6 +238,15 @@ impl Backend for Seatbelt {
         if !policy.keychain || (policy.protect_credentials && policy.network == Network::Deny) {
             output.push_str("(deny mach-lookup\n  (global-name \"com.apple.SecurityServer\")\n  (global-name \"com.apple.securityd\")\n  (global-name \"com.apple.securityd.xpc\")\n  (global-name \"com.apple.security.agent\"))\n");
         }
+        // Decide the clipboard last and in both directions, because the rules above may
+        // allow or deny services wholesale. Without the read-only database of apps and
+        // file types, macOS accepts a copy but does not share it outside the sandbox.
+        // Neither service can start an app.
+        output.push_str(if policy.clipboard {
+            "(allow mach-lookup (global-name \"com.apple.pasteboard.1\") (global-name \"com.apple.lsd.mapdb\"))\n"
+        } else {
+            "(deny mach-lookup (global-name \"com.apple.pasteboard.1\"))\n"
+        });
         Ok(output)
     }
 

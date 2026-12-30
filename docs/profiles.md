@@ -152,6 +152,7 @@ compile time.
 | `environment.inherit` | `false` | `false` | `true` | `false` |
 | `runtime.basic` | `true` | `true` | `false`; open baseline supplies runtime operations | `true` |
 | `runtime.service_ipc` | `false` | `false` | `true` | `false` |
+| `runtime.clipboard` | Closed | Closed | `true` | `true` on macOS; closed on Linux |
 | `runtime.temp_dir` | `auto` | `auto` | `system` | `auto` |
 | `filesystem.protect_credentials` | `true` | `true` | `true` | `true` |
 
@@ -229,6 +230,8 @@ Limits:
 
 - Commands that pi runs can read every kept key. On macOS they can also read the
   logins saved in `~/.pi/agent/auth.json`. Networking is unrestricted.
+- **macOS:** commands that pi runs can read and change the [clipboard](#clipboard).
+- **Linux:** pi copies through the terminal. Pasting images does not work.
 - Provider keys are listed by name. `*_API_KEY` would also pass unrelated keys.
 - **macOS:** a hostile program can swap `models-store.json` or a `*.lock` path for a
   link to a read-only path, such as pi's extensions. The next launch then grants
@@ -512,6 +515,42 @@ It can break public trust-root discovery and saved logins. The online default ke
 it true: direct keychain-file denies do **not** promise complete service-mediated
 keychain isolation. Linux rejects an explicit false setting as unsupported.
 
+### Clipboard
+
+`runtime.clipboard` controls reading **and** changing the desktop clipboard:
+
+- **Opening it lets every program in the sandbox read what you copied**, including
+  passwords. With networking on, a program could send it elsewhere.
+- A program can also replace the clipboard. Check commands before pasting them into an
+  ordinary terminal.
+- Pasting text with your terminal's own shortcut never needs it.
+- On macOS, programs can then also list installed apps, but not start them.
+
+| Setting | macOS | Linux |
+| --- | --- | --- |
+| `true` | Opens the clipboard only, even with `service_ipc = false`. | Needs `service_ipc = true`; otherwise refused. |
+| `false` | Closes it, even with `service_ipc = true`. | Refused with `service_ipc = true`. |
+| Omitted | Open only in open mode with `service_ipc = true`. | Follows desktop access, which `service_ipc` controls. |
+
+- A **later** profile's `service_ipc = false` closes it again.
+- Linux programs reach the clipboard through the display socket. On X11, that socket
+  also allows watching and controlling other windows.
+- Copied files arrive as paths. Programs still need read access to those files.
+
+**Copying without opening it:** many terminals accept text to copy from programs
+(OSC 52). Programs can then set the clipboard, but not read it. For pi on macOS:
+
+```toml
+version = 1
+extends = "pi"
+
+[runtime]
+clipboard = false
+
+[environment.set]
+PI_CLIPBOARD_OSC52 = "1"
+```
+
 ## Environment rules
 
 `keep` and `drop` match whole names case-insensitively:
@@ -593,6 +632,7 @@ Enable with `runtime.temporary_directory=true`; choose `runtime.temp_dir`:
 Standalone schema defaults remain `mode="open"`, credential protection on, and
 runtime/scratch disabled. Network and environment inheritance follow mode when
 omitted. Service IPC and keychain access default true; temp selection defaults auto.
+The clipboard defaults to open only in open mode with service IPC.
 
 | Field type | Merge behavior |
 | --- | --- |

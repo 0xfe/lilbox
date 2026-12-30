@@ -162,6 +162,10 @@ socket that is not below a denied path, not only those in granted directories.
 `runtime.keychain=false` additionally blocks macOS security services and may break
 native TLS discovery. Linux rejects that setting as unsupported.
 
+`runtime.clipboard=true` lets programs read everything you copy, including passwords
+from a password manager, and replace it. It is on in `permissive`, and in `pi` on macOS.
+See [clipboard](profiles.md#clipboard).
+
 ## Security boundaries
 
 Open mode protects selected paths; it is not workspace confinement. Closed mode

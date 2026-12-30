@@ -344,6 +344,8 @@ fn policy_remedy(error: &str) -> &'static str {
         "Choose an owned, non-symlink mode-0700 directory using runtime.temp_dir, or use temp_dir = \"private\". Repair the specific unsafe scratch path named above; rerun doctor."
     } else if error.contains("runtime.basic") {
         "Set runtime.basic = true for ordinary command execution in a closed profile; rerun `lilbox check`."
+    } else if error.contains("runtime.clipboard") {
+        "Correct runtime.clipboard as described above. Linux controls the clipboard together with other desktop access through runtime.service_ipc; rerun `lilbox check`."
     } else if error.contains("keychain") {
         "Remove runtime.keychain = false from a Linux profile; that restriction is supported only on macOS."
     } else if error.contains("environment.") {

@@ -142,6 +142,8 @@ macOS `runtime.keychain=false` blocks security services but can break
 native public-trust discovery; Linux rejects that macOS-only restriction.
 Online defaults retain native trust services. Never disable
 TLS verification. Direct keychain-file denial does not block all service access.
+`runtime.clipboard=true` opens the macOS clipboard for reading and writing. Ask the user
+first: programs can then read copied passwords. Linux needs `service_ipc=true` for it.
 
 ### Override a deny
 

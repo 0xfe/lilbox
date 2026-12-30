@@ -409,6 +409,14 @@ resolver socket above. Anonymous child IPC
 is not a service endpoint. `runtime.keychain=false` also denies security services,
 including when online; this explicit choice can break native TLS discovery.
 
+`runtime.clipboard` decides the Mach service `com.apple.pasteboard.1` in a final rule after
+all others. Opening it also allows `com.apple.lsd.mapdb`, the read-only database of apps
+and file types. Without that, macOS keeps copies private to the sandbox.
+
+Like sockets, the clipboard remembers its layer, so that a later `service_ipc=false`
+closes it. The Linux backend rejects settings that would need to separate the clipboard
+from other desktop access.
+
 Private-keychain files remain on the filesystem deny list. Permitting the native
 services does permit service-mediated keychain operations subject to macOS's own
 authorization; it is not a guarantee that no keychain item can be accessed.

@@ -848,6 +848,22 @@ pub fn show(
         &loaded.origin("runtime.service_ipc", None),
         origins,
     );
+    // Name the setting that decided, which may be another one.
+    let clipboard = match p.runtime.clipboard {
+        None => "follows mode and runtime.service_ipc".into(),
+        Some(true) if !policy.clipboard => format!(
+            "closed by runtime.service_ipc = false [{}]",
+            loaded.origin("runtime.service_ipc", None)
+        ),
+        Some(_) => loaded.origin("runtime.clipboard", None),
+    };
+    scalar(
+        &mut output,
+        "runtime.clipboard",
+        policy.clipboard,
+        &clipboard,
+        origins,
+    );
     scalar(
         &mut output,
         "runtime.keychain (macOS)",

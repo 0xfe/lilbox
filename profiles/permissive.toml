@@ -22,3 +22,5 @@ keep_proxy_credentials = false
 temporary_directory = true
 temp_dir = "system"
 service_ipc = true
+# Programs can read whatever you copied, including passwords.
+clipboard = true
