@@ -873,7 +873,9 @@ fn check_explains_winning_and_inactive_overrides() {
     fs::remove_file(&target).unwrap();
     std::os::unix::fs::symlink(fixture.base.join("home/vault"), &target).unwrap();
     let line = fixture.finding(Some("base"), &[read]);
-    assert!(line.contains("warning") && line.contains("a symlink moves it out"));
+    assert!(
+        line.contains("warning") && line.contains("a symlink below the denied path redirects it")
+    );
     assert!(line.contains("home/vault"), "{line}");
 }
 
@@ -934,7 +936,7 @@ fn check_validates_override_path_syntax_by_index() {
     }
 }
 
-/// Linux mounts only what exists at startup, so an absent target stays denied.
+/// Linux mounts only what exists at startup, so an absent target gets its parent's access.
 #[test]
 fn absent_override_targets_are_reported_on_linux() {
     let fixture = Overrides::new();
@@ -945,7 +947,7 @@ fn absent_override_targets_are_reported_on_linux() {
     let line = fixture.finding(Some("work"), &["filesystem.override.allow_read"]);
     let (allowed, text) = fixture.cani("work", "read-path", "~/.ssh/absent");
     if cfg!(target_os = "linux") {
-        assert!(line.contains("warning") && line.contains("stays denied"));
+        assert!(line.contains("warning") && line.contains("nearest existing parent applies"));
         // With the denied directory absent as well, neither rule applies.
         fs::remove_dir_all(fixture.base.join("home/.ssh")).unwrap();
         let line = fixture.finding(Some("work"), &["filesystem.override.allow_read"]);

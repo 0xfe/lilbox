@@ -77,6 +77,11 @@ impl Tree {
 
     /// Run a program under a named profile with a clean environment.
     fn run(&self, profile: &str, args: &[&str]) -> Output {
+        self.run_with(&self.home.join("c"), profile, args)
+    }
+
+    /// Run a program with another configuration directory, which may be absent.
+    fn run_with(&self, config: &Path, profile: &str, args: &[&str]) -> Output {
         for listener in &self.listeners {
             while listener.accept().is_ok() {}
         }
@@ -86,7 +91,7 @@ impl Tree {
             .env("PATH", "/usr/bin:/bin")
             .current_dir(&self.work)
             .arg("--config-dir")
-            .arg(self.home.join("c"))
+            .arg(config)
             .args(["-p", profile, "exec"])
             .args(args)
             .output()
@@ -447,27 +452,188 @@ fn one_docker_socket_can_be_reopened_under_the_shipped_permissive_profile() {
     }
 }
 
-/// An override still works when its written path goes through a link inside the deny.
+/// A link below the denied path must not redirect an override to a neighbor, such
+/// as from known_hosts to a private key. The denied path itself may be a link.
 #[test]
 #[ignore = "requires the native host sandbox; run just test-sandbox"]
-fn overrides_follow_links_that_stay_inside_the_denied_path() {
+fn links_cannot_redirect_an_override_inside_the_denied_path() {
     let tree = Tree::new();
     symlink("b", tree.home.join("r/a/current")).unwrap();
+    symlink("r/a", tree.home.join("alias")).unwrap();
     for mode in [
         "mode = \"open\"",
         "extends = \"isolated\"\nnetwork = \"allow\"",
     ] {
+        let profile = |deny: &str, path: &str| {
+            tree.profile(
+                "p",
+                &format!(
+                    "version = 1\n{mode}\n[filesystem]\ndeny = [\"{deny}\"]\n[filesystem.override]\nallow_write = [\"{path}\"]"
+                ),
+            );
+            let flags = tree.probe("p", &["r/a/b/a", "r/a/b", "r/a/a"]);
+            flags.iter().map(|f| f[..2].to_owned()).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            profile("~/r/a", "~/r/a/current/a"),
+            ["00", "00", "00"],
+            "{mode}"
+        );
+        assert_eq!(
+            profile("~/r/a", "~/r/a/current"),
+            ["00", "00", "00"],
+            "{mode}"
+        );
+        assert_eq!(
+            profile("~/alias", "~/alias/b/a"),
+            ["11", "00", "00"],
+            "{mode}"
+        );
+    }
+}
+
+/// Renaming an ancestor would let a program prepare a new tree, with links in it,
+/// for the next launch to grant.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn ancestors_of_grants_cannot_be_replaced() {
+    let tree = Tree::new();
+    fs::create_dir_all(tree.work.join("a/cache")).unwrap();
+    fs::create_dir_all(tree.work.join("b")).unwrap();
+    fs::write(tree.work.join("b/state.json"), "{}").unwrap();
+    fs::create_dir_all(tree.home.join("vault/pub/sub/state")).unwrap();
+    tree.profile(
+        "p",
+        "version = 1\nextends = \"isolated\"\n[filesystem]\nallow_write = [\"${CWD}\", \"${CWD}/a/cache\", \"${CWD}/b/state.json\"]\ndeny = [\"~/vault\"]\n[filesystem.override]\nallow_write = [\"~/vault/pub\", \"~/vault/pub/sub/state\"]",
+    );
+    for attack in ["mv a old", "mv b old", "mv ~/vault/pub/sub ~/vault/pub/old"] {
+        let output = tree.run("p", &["/bin/sh", "-ec", attack]);
+        assert!(!output.status.success(), "{attack}: {output:?}");
+    }
+    // Ordinary work beside and inside them continues.
+    let script = "echo 1 > a/cache/f; echo 2 > a/new; mv a/new a/newer; mkdir c; mv c d; echo 3 > ~/vault/pub/f";
+    let output = tree.run("p", &["/bin/sh", "-ec", script]);
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// Installing a configuration directory would choose the next launch's policy,
+/// even though the denied profile path inside it is never touched.
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn absent_configuration_directories_cannot_be_installed() {
+    let tree = Tree::new();
+    let config = tree.home.join("absent/lilbox");
+    for target in [tree.work.join(".lilbox"), tree.home.join("absent")] {
+        let target = target.to_str().unwrap();
+        for attack in ["mkdir", "mkdir evil; mv evil", "ln -s /tmp", "echo x >"] {
+            let script = format!("rm -rf evil; {attack} '{target}'");
+            let output = tree.run_with(&config, "permissive", &["/bin/sh", "-ec", &script]);
+            assert!(!output.status.success(), "{script}: {output:?}");
+            assert!(fs::symlink_metadata(target).is_err(), "{script}");
+        }
+    }
+}
+
+/// A denied or ungranted program must not run, even though it stays sandboxed.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn programs_run_only_from_readable_paths() {
+    let tree = Tree::new();
+    for directory in ["r/a", "r/a/a", "r/b", "other"] {
+        fs::create_dir_all(tree.home.join(directory)).unwrap();
+        let program = tree.home.join(directory).join("x");
+        fs::copy(env!("CARGO_BIN_EXE_lilbox"), program).unwrap();
+    }
+    for (mode, other) in [
+        ("mode = \"open\"", true),
+        ("extends = \"isolated\"\nnetwork = \"allow\"", false),
+    ] {
         tree.profile(
             "p",
             &format!(
-                "version = 1\n{mode}\n[filesystem]\ndeny = [\"~/r/a\"]\n[filesystem.override]\nallow_read = [\"~/r/a/current/a\"]"
+                "version = 1\n{mode}\n[filesystem]\nallow_read = [\"~/r/b\"]\ndeny = [\"~/r/a\"]\n[filesystem.override]\nallow_read = [\"~/r/a/a\"]"
             ),
         );
-        let flags = tree.probe("p", &["r/a/current/a", "r/a/b/a", "r/a/current", "r/a/b"]);
+        for (path, runs) in [
+            ("r/b", true),
+            ("r/a/a", true),
+            ("r/a", false),
+            ("other", other),
+        ] {
+            let script = format!("~/{path}/x --version");
+            let output = tree.run("p", &["/bin/sh", "-c", &script]);
+            assert_eq!(output.status.success(), runs, "{mode} {path}: {output:?}");
+        }
+    }
+}
+
+/// An absent path may later appear in another case, which macOS treats as the same.
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn denies_of_absent_paths_ignore_case() {
+    let tree = Tree::new();
+    tree.profile(
+        "p",
+        "version = 1\nmode = \"open\"\n[filesystem]\ndeny = [\"~/Vault\"]\nallow_read = [\"~/vault/pub\"]",
+    );
+    // Launch while the path is absent, and let the program wait for it to appear.
+    let script = "until [ -e ~/ready ]; do sleep 0.05; done; cat ~/vault/pub/f";
+    let ready = tree.home.join("ready");
+    let secret = tree.home.join("vault/pub");
+    let output = std::thread::scope(|scope| {
+        let run = scope.spawn(|| tree.run("p", &["/bin/sh", "-c", script]));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("f"), "data\n").unwrap();
+        fs::write(&ready, "").unwrap();
+        run.join().unwrap()
+    });
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+}
+
+/// Absent grants inside a reopened directory need no mount. Creating one for them
+/// would leave files on the host, or fail below a read-only directory.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn absent_grants_inside_a_reopened_directory_leave_no_trace() {
+    let tree = Tree::new();
+    for (access, script) in [
+        ("allow_read", "test ! -e ~/r/a/later && cat ~/r/a/f"),
+        ("allow_write", "mkdir ~/r/a/later && echo 1 > ~/r/a/later/f"),
+    ] {
+        tree.profile(
+            "p",
+            &format!(
+                "version = 1\nextends = \"isolated\"\n[filesystem]\ndeny = [\"~/r\"]\n[filesystem.override]\n{access} = [\"~/r/a\", \"~/r/a/later\"]"
+            ),
+        );
+        let output = tree.run("p", &["/usr/bin/true"]);
+        assert!(output.status.success(), "{access}: {output:?}");
+        assert!(!tree.home.join("r/a/later").exists(), "{access}");
+        let output = tree.run("p", &["/bin/sh", "-c", script]);
+        assert!(output.status.success(), "{access}: {output:?}");
+    }
+}
+
+/// Linux cannot protect a link that leads to a denied path, so it must say so.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn replaceable_links_to_denied_paths_are_reported() {
+    let tree = Tree::new();
+    symlink("r/a", tree.home.join(".ssh")).unwrap();
+    for (mode, reported) in [("mode = \"open\"", true), ("extends = \"isolated\"", false)] {
+        tree.profile("p", &format!("version = 1\n{mode}"));
+        let output = tree.run("p", &["/bin/true"]);
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
         assert_eq!(
-            flags.iter().map(|f| &f[..2]).collect::<Vec<_>>(),
-            ["10", "10", "00", "00"],
-            "{mode}"
+            text.contains("replaceable symlinks"),
+            reported,
+            "{mode}: {text}"
         );
     }
 }

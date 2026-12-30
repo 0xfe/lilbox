@@ -158,22 +158,22 @@ fn cover_denied(
     mounts: &Mounts,
     mut empty_fd: impl FnMut() -> Result<String>,
 ) -> Result<()> {
-    // An override's own path may sit below a deny without being a deny itself.
-    // Pin reopened ancestors of deeper denies too, or renaming one would move a
-    // denied child out from under its mask.
-    let mut points: BTreeSet<PathBuf> = mounts.deny.clone();
-    points.extend(mounts.read.union(&mounts.write).cloned());
-    for deny in &mounts.deny {
-        points.extend(deny.ancestors().skip(1).map(Path::to_path_buf));
+    // Include every ancestor of a rule: mounting a reopened one again pins it, so
+    // that it cannot be renamed to move a denied child out from under its mask.
+    // Absent paths need no mount, and bubblewrap would create them on the host;
+    // the nearest existing parent already decides the access there.
+    let mut points = BTreeSet::new();
+    for path in mounts.deny.iter().chain(&mounts.read).chain(&mounts.write) {
+        points.extend(path.ancestors().map(Path::to_path_buf));
     }
-    points.retain(|path| covered(path, &mounts.deny));
+    points.retain(|path| covered(path, &mounts.deny) && path.exists());
 
     // Decide which points an override exposes before emitting anything, because
     // a mask's permissions depend on whether something is mounted inside it.
     let mut reopened = BTreeSet::new();
     for path in &points {
         let region = policy.region(path);
-        if (region.read || region.write || region.socket) && path.try_exists()? {
+        if region.read || region.write || region.socket {
             reopened.insert(path.clone());
         }
     }
@@ -224,39 +224,11 @@ fn cover_denied(
             done.push((path.clone(), Cover::Masked(false)));
         }
     }
-    link_overrides(args, policy, &reopened, &done)?;
     // Mount points inside a mask had to be created first; now freeze the masks.
     // Remounting affects only the mask, not the writable binds inside it.
     for (path, cover) in &done {
         if matches!(cover, Cover::Masked(true)) {
             args.extend(["--remount-ro".into(), path.into()]);
-        }
-    }
-    Ok(())
-}
-
-/// Recreate symlinks that an override's written path passes through inside a mask;
-/// otherwise the reopened path would only be reachable by its resolved name.
-fn link_overrides(
-    args: &mut Vec<OsString>,
-    policy: &Policy,
-    reopened: &BTreeSet<PathBuf>,
-    done: &[(PathBuf, Cover)],
-) -> Result<()> {
-    let mut links = BTreeSet::new();
-    for rule in policy.overrides() {
-        if reopened.contains(&rule.resolved) {
-            links.extend(rule.written.ancestors().map(Path::to_path_buf));
-        }
-    }
-    for link in ordered(&links) {
-        let nearest = done.iter().rev().find(|(p, _)| link.starts_with(p));
-        if matches!(nearest, Some((_, Cover::Masked(true))))
-            && fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            args.push("--symlink".into());
-            args.push(fs::read_link(link)?.into());
-            args.push(link.into());
         }
     }
     Ok(())
@@ -348,15 +320,17 @@ fn arguments(
             args.push(link.into());
         }
     }
-    // Pins prevent ancestor renames. Only bind already-granted host trees;
+    // Pins prevent ancestor renames, which would expose a denied child or let a
+    // program prepare a different tree, with links, for the next launch to grant.
+    // Only bind already-granted host trees;
     // binding a synthetic ancestor in closed mode would leak ungranted files.
     let mut bindings: BTreeSet<_> = mounts.read.union(&mounts.write).cloned().collect();
     if let Some(path) = &policy.temporary_tmpfs {
         bindings.insert(path.clone());
     }
-    for deny in &mounts.deny {
+    for rule in mounts.deny.iter().chain(&mounts.read).chain(&mounts.write) {
         bindings.extend(
-            deny.ancestors()
+            rule.ancestors()
                 .skip(1)
                 .filter(|p| p.parent().is_some() && p.is_dir() && mounts.visible(policy, p))
                 .map(Path::to_path_buf),

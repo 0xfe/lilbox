@@ -1,6 +1,7 @@
 ; Explicit `runtime.basic` capability bundle. Filesystem/toolchain grants live
 ; in the profile. Keep service lookup narrow; never grant all Mach services.
-(allow process-exec process-fork)
+; Running a program also needs a readable region; see `region` in seatbelt.rs.
+(allow process-fork)
 (allow signal (target same-sandbox))
 (allow process-info* (target same-sandbox))
 (allow sysctl-read)

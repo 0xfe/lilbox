@@ -8,8 +8,15 @@
   so existing profiles keep their meaning.
 - lilbox's own configuration can never be overridden, and a symlink cannot carry an
   override to another path. Overrides that cannot work are errors.
-- **Security:** on macOS, a sandboxed program can no longer replace a granted
-  directory with a symlink, which made the next launch grant the link's target.
+- **Security:** on macOS, a sandboxed program can no longer create `.lilbox` with its own
+  `profile.toml`, which the next launch would have trusted. An absent global
+  configuration directory is protected in the same way.
+- **Security:** a sandboxed program can no longer replace an existing granted directory,
+  or its ancestors, with a symlink. The next launch then granted the link's target.
+- **Security:** on macOS, programs in denied paths, or outside the grants of a closed
+  profile, no longer run. Previously they ran inside the sandbox.
+- Linux warns when a protected path is reached through a symlink that a program could
+  replace.
 - Add a bundled `pi` profile for the [pi coding agent](https://pi.dev): `lilbox -p pi pi`.
   An existing `pi.toml` in your configuration directory still wins. The installer now
   treats that name as shipped: it asks before replacing it, but

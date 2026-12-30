@@ -161,7 +161,8 @@ allow_sockets = ["~/.docker/run/docker.sock"]     # connect to one Unix socket
 - To close a path again, add an ordinary `deny` in a child.
 - Do not set `protect_credentials=false` for one exception; it drops the whole list.
 - lilbox's configuration directory and profile files cannot be overridden.
-- Write the path inside the denied directory itself, not through a symlink.
+- Write the path inside the denied directory itself, not through a symlink. A link below
+  the denied directory turns the override off; name the real path.
 - An error means that the override cannot work. Fix the path; do not broaden it.
 
 Ask the user before adding any override. **Docker access usually means access to all

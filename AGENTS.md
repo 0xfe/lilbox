@@ -126,8 +126,8 @@ contents change. Finish with `git diff --check` and review the diff.
   beats every ordinary grant. An override beats a deny only when it is at least as
   specific and from the same or a later profile. Keep these safeguards:
   - lilbox configuration rules are locked; nothing overrides them.
-  - An override's written path must be inside the deny, not only its resolved path.
-    Otherwise a symlink could carry it to another denied path at the next launch.
+  - A symlink below the denied path makes an override inert. Otherwise a program could
+    redirect it to another file, even in the same directory, for the next launch.
   - Useless or contradictory overrides are errors. Never ignore them silently.
   - Decide precedence only in `src/rules.rs`, never in a backend.
 - Preserve canonical/lexical path protection and protection against renaming
@@ -149,8 +149,10 @@ contents change. Finish with `git diff --check` and review the diff.
 - On Linux, ignore absent deny paths at startup and report at most three plus a
   remainder count. Do not create placeholders or freeze their parent directories.
   Names created later may be accessible. Existing denies retain precedence and
-  ancestor protection. Apply regions parent-first; preserve aliases. An override
-  whose target is absent stays denied.
+  ancestor protection. Apply regions parent-first; preserve aliases. Rules
+  whose path is absent get no mount; the nearest existing parent decides.
+- A sandboxed program must not choose the next launch's policy. Keep absent
+  configuration directories uncreatable on macOS and grants' ancestors unmovable.
 - On Linux, refuse an effective `allow_sockets` with `service_ipc=false`; seccomp
   cannot open one socket.
 - Linux network deny must block Unix sockets as well as TCP/UDP. A network

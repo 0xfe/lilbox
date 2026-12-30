@@ -58,12 +58,27 @@ pub struct Rule {
     pub origin: String,
 }
 
+/// Compare paths as the platform's usual filesystem does. Existing paths already
+/// carry their real case; this matters for paths that do not exist yet, where
+/// `~/Vault` and `~/vault` would later name the same directory on macOS.
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        path.to_string_lossy().to_lowercase().into()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 impl Rule {
     /// Whether any spelling of a queried path lies at or below this rule.
     pub fn matches(&self, aliases: &BTreeSet<PathBuf>) -> bool {
-        aliases
-            .iter()
-            .any(|p| p.starts_with(&self.written) || p.starts_with(&self.resolved))
+        // Only denies ignore case: matching too much there is the safe direction.
+        let deny = self.effect == Effect::Deny;
+        aliases.iter().any(|path| {
+            self.paths()
+                .iter()
+                .any(|own| path.starts_with(own) || (deny && folded(path).starts_with(folded(own))))
+        })
     }
 
     /// Both spellings of this rule's path.
@@ -83,27 +98,35 @@ impl Rule {
 
     /// Decide one grant/deny conflict: narrower-or-equal AND same-or-later wins.
     ///
-    /// The written path must be inside the deny as well as the resolved one.
-    /// Otherwise a sandboxed program could replace a writable directory with a
-    /// symlink to a denied one and have the next launch expose the link's target.
+    /// A symlink must not have redirected the override; see `stays_inside`.
     pub fn beats(&self, deny: &Rule) -> bool {
         matches!(self.effect, Effect::Override(_))
             && !deny.locked
-            && self.written.starts_with(&deny.written)
-            && self.resolved.starts_with(&deny.resolved)
+            && self.stays_inside(deny)
             && self.layer >= deny.layer
             // An exact tie in one profile is contradictory; stay restrictive.
             && !(self.layer == deny.layer && self.resolved == deny.resolved)
     }
 
-    /// Whether symlinks move this override out of the denied path it is written in.
+    /// Whether this path names the same place below the deny before and after
+    /// following symlinks. The denied path itself may be a link, but nothing below
+    /// it: a sandboxed program that may write there could otherwise replace the
+    /// reopened path with a link, and have the next launch expose the link's target,
+    /// whether that is elsewhere or a neighbor such as a private key.
+    fn stays_inside(&self, deny: &Rule) -> bool {
+        self.written
+            .strip_prefix(&deny.written)
+            .is_ok_and(|below| folded(&self.resolved) == folded(&deny.resolved.join(below)))
+    }
+
+    /// Whether a symlink redirects this override below a denied path it is written in.
     /// Such an override is inert: it neither reopens nor grants its target.
     pub fn escapes(&self, rules: &[Rule]) -> bool {
         matches!(self.effect, Effect::Override(_))
             && rules.iter().any(|deny| {
                 deny.effect == Effect::Deny
                     && self.written.starts_with(&deny.written)
-                    && !self.resolved.starts_with(&deny.resolved)
+                    && !self.stays_inside(deny)
             })
     }
 }

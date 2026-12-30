@@ -76,6 +76,19 @@ pub fn ignored_denies(policy: &Policy) -> String {
     format!("Ignored absent deny paths: {names}. Their deny rules are inactive for this run.")
 }
 
+/// Warn about protected symlinks that a sandboxed program could replace.
+#[cfg(target_os = "linux")]
+pub fn replaceable_links(links: &std::collections::BTreeSet<std::path::PathBuf>) -> String {
+    let names: Vec<_> = links
+        .iter()
+        .map(|p| safe(&p.display().to_string()))
+        .collect();
+    format!(
+        "Protected paths reached through replaceable symlinks: {}. Programs in this profile can replace these links, and later launches would then not protect their current targets. Use real directories, or also list the targets in filesystem.deny.",
+        names.join(", ")
+    )
+}
+
 /// Indent SBPL expressions while preserving quoted strings, regexes, and comments.
 /// This is presentation only; backend execution consumes the original renderer output.
 pub fn indent_sbpl(source: &str) -> String {

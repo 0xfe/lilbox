@@ -34,7 +34,8 @@ fn quote(path: &Path) -> Result<String> {
 }
 
 /// Emit one region's complete access, replacing anything set by its parents.
-fn region(output: &mut String, region: &Region) -> Result<()> {
+/// `executable` says whether readable regions may also run programs.
+fn region(output: &mut String, region: &Region, executable: bool) -> Result<()> {
     let path = quote(&region.path)?;
     if region.denied {
         // Seatbelt resolves operation-specific rules ahead of a wildcard
@@ -50,6 +51,11 @@ fn region(output: &mut String, region: &Region) -> Result<()> {
             output,
             "(deny network-outbound (remote unix-socket (subpath {path})))"
         )?;
+        // Neither do they stop the kernel from running a program there.
+        writeln!(output, "(deny process-exec* (subpath {path}))")?;
+    }
+    if region.read && executable {
+        writeln!(output, "(allow process-exec* (subpath {path}))")?;
     }
     // A denied region is still readable or writable when an override won. The
     // explicit operations undo the matching ones denied by a parent region.
@@ -85,23 +91,34 @@ fn pinned(policy: &Policy) -> BTreeSet<PathBuf> {
     for rule in &policy.rules {
         for path in rule.paths() {
             // Otherwise an agent could rename an allowed ancestor and access a
-            // denied child under its new name. Protect the entire ancestor chain.
-            // Grants need the same: see below.
-            let is_deny = rule.effect == Effect::Deny;
-            if is_deny || path.is_dir() {
-                pins.extend(path.ancestors().skip(1).map(Path::to_path_buf));
-            }
+            // denied child under its new name, or put a prepared directory in its
+            // place, with links that the next launch would follow for a grant.
+            pins.extend(path.ancestors().skip(1).map(Path::to_path_buf));
             // Replacing a granted directory is also how it could become a link;
             // see `link_free`. Its rule misses the atomic swap that
             // renameatx_np(RENAME_SWAP) does, but this one does not. Files stay
             // replaceable, because programs save them by renaming a new copy.
-            if !is_deny && path.is_dir() {
+            if rule.effect != Effect::Deny && path.is_dir() {
                 pins.insert(path.clone());
             }
         }
     }
     pins.retain(|path| path.parent().is_some());
     pins
+}
+
+/// List absent directories that lilbox's own configuration would live in. Creating
+/// one, or renaming a prepared one into place, would install a profile that the
+/// next launch trusts, without ever touching the denied profile path itself.
+fn uncreatable(policy: &Policy) -> BTreeSet<PathBuf> {
+    policy
+        .denies()
+        .filter(|rule| rule.locked)
+        .flat_map(|rule| rule.paths())
+        .flat_map(|path| path.ancestors().skip(1))
+        .filter(|path| path.symlink_metadata().is_err())
+        .map(Path::to_path_buf)
+        .collect()
 }
 
 /// List granted paths and their ancestors, where no symlink may be created. The
@@ -187,14 +204,22 @@ impl Backend for Seatbelt {
         }
         // Paths come after the network and IPC baselines so that a socket override
         // can replace them. Regions are parent-first and the last match wins.
+        let executable = policy.mode == Mode::Open || policy.basic_runtime;
         let regions = policy.regions();
         for area in &regions {
-            region(&mut output, area)?;
+            region(&mut output, area, executable)?;
         }
         for path in pinned(policy) {
             writeln!(
                 output,
                 "(deny file-write-unlink (literal {}))",
+                quote(&path)?
+            )?;
+        }
+        for path in uncreatable(policy) {
+            writeln!(
+                output,
+                "(deny file-write-create (literal {}))",
                 quote(&path)?
             )?;
         }

@@ -234,6 +234,17 @@ fn run() -> Result<()> {
             )
         );
     }
+    #[cfg(target_os = "linux")]
+    {
+        let links = policy.replaceable_links();
+        if !links.is_empty() {
+            let message = display::replaceable_links(&links);
+            eprintln!(
+                "{}",
+                display::paint(&message, "33", cli.color.enabled(true))
+            );
+        }
+    }
     match &cli.command {
         Some(Action::Policy) => {
             print!(
