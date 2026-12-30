@@ -6,7 +6,7 @@ use super::{Backend, SandboxCommand};
 use crate::{
     config::{Mode, Network},
     policy::{Policy, canonicalize_future},
-    rules::{Access, Effect},
+    rules::{Access, Effect, Rule},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -19,7 +19,10 @@ use std::{
     process::Command,
 };
 
+pub mod gate;
 mod seccomp;
+
+use seccomp::UnixSockets;
 
 /// Stateless Linux backend; per-launch resources live in SandboxCommand.
 pub struct Bubblewrap;
@@ -36,6 +39,14 @@ fn ordered(paths: &BTreeSet<PathBuf>) -> Vec<&PathBuf> {
     let mut paths: Vec<_> = paths.iter().collect();
     paths.sort_by_key(|p| (p.components().count(), *p));
     paths
+}
+
+/// Whether a rule can expose its path. Redirected overrides cannot, and neither can
+/// a socket override that a later profile closed.
+fn exposes(policy: &Policy, rule: &Rule) -> bool {
+    rule.effect != Effect::Deny
+        && !rule.escapes(&policy.rules)
+        && (rule.effect != Effect::Override(Access::Socket) || policy.socket_override_applies(rule))
 }
 
 /// Canonical grants and existing exclusions for this launch.
@@ -61,7 +72,7 @@ impl Mounts {
                     Effect::Allow(given) | Effect::Override(given) => access.contains(&given),
                     Effect::Deny => false,
                 })
-                .filter(|rule| !rule.escapes(&policy.rules))
+                .filter(|rule| exposes(policy, rule))
                 .map(|rule| rule.resolved.clone())
                 .collect()
         };
@@ -79,8 +90,9 @@ impl Mounts {
             write.remove(&canonicalize_future(path)?);
         }
         Ok(Self {
-            // A socket is only reachable if its path is mounted, and a mounted
-            // path is readable, so socket overrides are read grants here.
+            // With service IPC, a socket is reachable only if its path is mounted.
+            // Without it, the gate connects from outside, but many programs first
+            // look for the file. A mounted path is readable, so these are read grants.
             read: targets(&[Access::Read, Access::Socket]),
             write,
             deny,
@@ -121,23 +133,15 @@ fn bind(args: &mut Vec<OsString>, path: &Path, write: bool) {
     args.push(path.into());
 }
 
-/// Refuse a socket override that the seccomp filter would silently defeat.
-fn check_sockets(policy: &Policy) -> Result<()> {
+/// Choose the syscall restriction for Unix sockets.
+fn unix_sockets(policy: &Policy) -> UnixSockets {
     if policy.service_ipc {
-        return Ok(());
+        UnixSockets::Open
+    } else if policy.opens_selected_sockets() {
+        UnixSockets::Gated
+    } else {
+        UnixSockets::Blocked
     }
-    // Without service IPC, seccomp blocks AF_UNIX itself. BPF cannot read the
-    // pathname passed to connect, so a single socket cannot be excepted.
-    for rule in policy.overrides() {
-        if policy.region(&rule.resolved).socket {
-            bail!(
-                "{} {}: Linux cannot open one Unix socket while runtime.service_ipc = false; set runtime.service_ipc = true, or remove this override",
-                rule.field,
-                rule.written.display()
-            );
-        }
-    }
-    Ok(())
 }
 
 /// How one excluded or reopened path is presented inside the sandbox.
@@ -241,7 +245,8 @@ fn arguments(
     mut empty_fd: impl FnMut() -> Result<String>,
     seccomp_fd: &str,
 ) -> Result<Vec<OsString>> {
-    seccomp::filter(policy.network, policy.service_ipc)?; // Also reject unsupported syscall ABIs.
+    let unix = unix_sockets(policy);
+    seccomp::filter(policy.network, unix)?; // Also reject unsupported syscall ABIs.
     if policy.mode == Mode::Closed && !policy.basic_runtime {
         bail!(
             "bubblewrap requires runtime.basic=true in closed mode; refusing to grant implicit execution"
@@ -252,7 +257,9 @@ fn arguments(
             "runtime.keychain=false is macOS-only; Linux service IPC is controlled by runtime.service_ipc"
         );
     }
-    check_sockets(policy)?;
+    if unix == UnixSockets::Gated {
+        gate::check_kernel()?;
+    }
     let mounts = Mounts::new(policy)?;
     // These trees must never expose host processes, devices, or kernel controls.
     for grant in mounts.read.iter().chain(&mounts.write).chain(&mounts.deny) {
@@ -293,7 +300,7 @@ fn arguments(
         let mut pending: Vec<_> = policy
             .rules
             .iter()
-            .filter(|rule| rule.effect != Effect::Deny && !rule.escapes(&policy.rules))
+            .filter(|rule| exposes(policy, rule))
             .flat_map(|rule| rule.paths().map(Clone::clone))
             .collect();
         while let Some(path) = pending.pop() {
@@ -409,9 +416,14 @@ impl Backend for Bubblewrap {
     fn render(&self, policy: &Policy) -> Result<String> {
         let args = arguments(policy, || Ok("<empty-file-fd>".into()), "<seccomp-fd>")?;
         let mut output = format!(
-            "# bubblewrap arguments; fd placeholders are supplied by lilbox\n# seccomp: {}; runtime.service_ipc={}\n{}",
+            "# bubblewrap arguments; fd placeholders are supplied by lilbox\n# seccomp: {}; runtime.service_ipc={}\n{}{}",
             seccomp::description(policy.network),
             policy.service_ipc,
+            if unix_sockets(policy) == UnixSockets::Gated {
+                "# lilbox stays running and connects only sockets named in filesystem.override.allow_sockets\n"
+            } else {
+                ""
+            },
             EXECUTABLE
         );
         for arg in args {
@@ -435,7 +447,7 @@ impl Backend for Bubblewrap {
         }
         let filter = memory_file(
             c"lilbox-seccomp",
-            &seccomp::filter(policy.network, policy.service_ipc)?,
+            &seccomp::filter(policy.network, unix_sockets(policy))?,
         )?;
         let filter_fd = filter.as_raw_fd().to_string();
         let mut files = vec![filter];
@@ -451,7 +463,17 @@ impl Backend for Bubblewrap {
         )?;
         let mut command = Command::new(EXECUTABLE);
         command.args(args);
-        Ok(SandboxCommand { command, files })
+        // The filter above lets Unix sockets through to the gate, so both must go
+        // together. The launch layer refuses to start the command without it.
+        let gate = match unix_sockets(policy) {
+            UnixSockets::Gated => Some(gate::Gate::new()?),
+            _ => None,
+        };
+        Ok(SandboxCommand {
+            command,
+            files,
+            gate,
+        })
     }
 }
 

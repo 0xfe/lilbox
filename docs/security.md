@@ -91,6 +91,17 @@ sockets on both platforms, including in `permissive`.
 
 See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
 
+#### Selected sockets on Linux
+
+With `service_ipc=false`, lilbox opens the sockets in `override.allow_sockets` itself.
+A small part of lilbox then keeps running **outside** the sandbox and answers requests
+from programs inside:
+
+- It accepts only a socket path, and checks its real location against the profile.
+- Programs inside never hold a Unix socket that they could connect themselves.
+- A bug in this part could expose other sockets. Profiles without `allow_sockets` do
+  not run it.
+
 ### Run the pi coding agent
 
 The shipped `pi` profile keeps pi's own code, extensions, and settings read-only.
@@ -143,7 +154,7 @@ explicitly dropped:
 File denial does **not** block all service-mediated keychain access. Online
 programs may access keychain APIs subject to macOS authorization. The default
 disables common service IPC separately from networking. Linux blocks
-new Unix/VM service sockets; macOS blocks named Unix endpoints and restricts Mach
+new Unix/VM service sockets, except [selected ones](#selected-sockets-on-linux); macOS blocks named Unix endpoints and restricts Mach
 lookups. The macOS DNS resolver socket stays reachable while online.
 Set `runtime.service_ipc=true` only when needed: on macOS it exposes every local
 socket that is not below a denied path, not only those in granted directories.

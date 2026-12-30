@@ -23,6 +23,11 @@
   `--overwrite-profiles` replaces it without asking.
 - Explain overrides: `profile cani connect-socket PATH`, override findings in `check`,
   and override lists in `profile show`. `doctor` now also checks name resolution.
+- Linux can open selected Unix sockets while `runtime.service_ipc = false` keeps all
+  others closed, as on macOS. lilbox makes these connections from outside the sandbox.
+  This needs Linux 5.9 or newer.
+- **Security:** on Linux, `runtime.service_ipc = false` now also blocks datagram socket
+  pairs. A program could use one to send to host sockets, including in `default`.
 - Add a [Docker example](examples/docker.toml).
 - Fix DNS on macOS for online profiles with `runtime.service_ipc = false` and for
   online closed profiles, including `default`. curl can now also read the system

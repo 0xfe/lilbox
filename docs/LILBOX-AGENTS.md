@@ -171,7 +171,7 @@ host files**, because a container can mount any path. Say so when you propose it
 | Platform | `allow_sockets` |
 | --- | --- |
 | macOS | Works with `runtime.service_ipc=false`; keep it false. |
-| Linux | Needs `runtime.service_ipc=true`, also makes the path readable, and needs the socket to exist at startup. If its service recreates the socket, name the directory. |
+| Linux | Works with `runtime.service_ipc=false`; keep it false. Needs Linux 5.9+. Also makes the path readable. |
 
 A later profile's `service_ipc=false` or `network="deny"` closes these sockets again.
 Confirm the result with `profile cani read-path`, `write-path`, or `connect-socket`.

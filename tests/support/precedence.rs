@@ -160,9 +160,9 @@ fn expected(rules: &[Sample], path: &str, open: bool, ipc: bool, ipc_layer: usiz
             && denies.iter().all(|d| wins(g, d))
     });
     let socket = if cfg!(target_os = "linux") {
-        // Visibility is the only per-path control, so sockets and files go together.
+        // With service IPC, visibility decides, so sockets and files go together.
         read |= override_socket;
-        ipc && read
+        if ipc { read } else { override_socket }
     } else {
         override_socket || (ipc && denies.is_empty())
     };
@@ -240,10 +240,7 @@ fn random_rule_chains_match_the_documented_precedence() {
                 .any(|d| d.layer == rule.layer && d.path == rule.path);
             let covered = denies.iter().any(|d| inside(rule.path, d.path));
             let socket = rule.key == "o.allow_sockets";
-            // Linux cannot open one socket while service IPC is off.
-            let unsupported = socket && !ipc && cfg!(target_os = "linux");
-            !rule.key.starts_with("o.")
-                || (!conflict && !unsupported && (covered || (socket && !ipc)))
+            !rule.key.starts_with("o.") || (!conflict && (covered || (socket && !ipc)))
         });
         for layer in 1..=3 {
             let base = if open {
@@ -436,20 +433,13 @@ fn one_docker_socket_can_be_reopened_under_the_shipped_permissive_profile() {
         let output = tree.run("docker", &["/bin/cat", path.to_str().unwrap()]);
         assert!(!output.status.success(), "{name}: {output:?}");
     }
-    // With service IPC off, macOS opens just this socket; Linux cannot, and says so.
+    // It also works with service IPC off, which closes every other socket.
     tree.profile(
         "closed",
         "version = 1\nextends = \"default\"\n[filesystem.override]\nallow_sockets = [\"~/.docker/run/s\"]",
     );
-    if cfg!(target_os = "linux") {
-        let output = tree.run("closed", &["/bin/echo", "launched"]);
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("cannot open one Unix socket"), "{error}");
-        assert!(output.stdout.is_empty());
-    } else {
-        assert!(connects("closed", "s"));
-        assert!(!connects("closed", "other"));
-    }
+    assert!(connects("closed", "s"));
+    assert!(!connects("closed", "other"));
 }
 
 /// A link below the denied path must not redirect an override to a neighbor, such

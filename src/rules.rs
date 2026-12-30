@@ -232,6 +232,16 @@ impl Policy {
         self.network == Network::Allow && (self.service_ipc || rule.layer >= self.service_ipc_layer)
     }
 
+    /// Whether some sockets are open although service IPC is off.
+    pub fn opens_selected_sockets(&self) -> bool {
+        !self.service_ipc
+            && self.overrides().any(|rule| {
+                rule.effect == Effect::Override(Access::Socket)
+                    && !rule.escapes(&self.rules)
+                    && self.socket_override_applies(rule)
+            })
+    }
+
     /// Compile rules to parent-first regions for enforcement. A backend that
     /// applies them in order, later regions replacing earlier ones, is exact.
     pub fn regions(&self) -> Vec<Region> {

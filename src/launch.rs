@@ -97,6 +97,8 @@ pub(crate) fn confined(
         bail!("missing command");
     }
     let mut prepared = backend.command(policy)?;
+    #[cfg(target_os = "linux")]
+    let gate = prepared.gate.as_ref().map(|gate| gate.installer());
     let command = &mut prepared.command;
     // Keep the File owners alive until exec, including when setup fails early.
     let preserved: Vec<i32> = prepared.files.iter().map(AsRawFd::as_raw_fd).collect();
@@ -120,6 +122,12 @@ pub(crate) fn confined(
         // caller could reuse its number for the pipe that reports a failed exec.
         .filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } != -1)
         .collect();
+    // The gate's channel is still needed in the callback, and closes on exec.
+    #[cfg(target_os = "linux")]
+    let descriptors: Vec<i32> = descriptors
+        .into_iter()
+        .filter(|fd| gate.as_ref().is_none_or(|gate| gate.channel() != *fd))
+        .collect();
     // SAFETY: the callback only invokes libc operations and reads preallocated
     // vectors. It must remain free of allocation, locks, and Rust buffered I/O.
     unsafe {
@@ -142,13 +150,19 @@ pub(crate) fn confined(
                     return Err(std::io::Error::last_os_error());
                 }
             }
+            // Last, because it pauses some system calls until lilbox answers them.
+            #[cfg(target_os = "linux")]
+            if let Some(gate) = &gate {
+                gate.install()?;
+            }
             Ok(())
         });
     }
     Ok(prepared)
 }
 
-/// Replace lilbox with the sandbox launcher; success never returns to Rust.
+/// Replace lilbox with the sandbox launcher; success never returns to Rust. A gate
+/// keeps lilbox running beside the launcher instead, and exits with its status.
 #[cfg(unix)]
 pub fn execute(
     backend: &dyn Backend,
@@ -160,8 +174,14 @@ pub fn execute(
     use std::os::unix::process::CommandExt;
     let mut prepared = confined(backend, policy, argv, environment)?;
     loaded.revalidate()?;
-    Err(prepared.command.exec())
-        .with_context(|| format!("failed to launch {} in sandbox", argv[0].to_string_lossy()))
+    let failure = || format!("failed to launch {} in sandbox", argv[0].to_string_lossy());
+    #[cfg(target_os = "linux")]
+    if let Some(gate) = prepared.gate.take() {
+        return gate
+            .supervise(&mut prepared.command, policy)
+            .with_context(failure);
+    }
+    Err(prepared.command.exec()).with_context(failure)
 }
 
 /// Refuse to prepare a probe on platforms without a supported execution backend.

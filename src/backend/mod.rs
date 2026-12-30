@@ -26,6 +26,9 @@ pub struct SandboxCommand {
     pub command: Command,
     /// Owned policy/mask files kept alive until exec; all other extra FDs are closed.
     pub files: Vec<std::fs::File>,
+    /// Opens selected Unix sockets from outside; the launch layer must serve it.
+    #[cfg(target_os = "linux")]
+    pub gate: Option<bubblewrap::gate::Gate>,
 }
 
 impl From<Command> for SandboxCommand {
@@ -34,6 +37,8 @@ impl From<Command> for SandboxCommand {
         Self {
             command,
             files: Vec::new(),
+            #[cfg(target_os = "linux")]
+            gate: None,
         }
     }
 }

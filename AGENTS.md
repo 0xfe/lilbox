@@ -31,7 +31,8 @@ is a historical implementation/verification record.
 - `src/environment.rs`: environment filtering/normalization and shell arguments.
 - `src/backend/`: backend interface, Seatbelt rendering/runtime SBPL, and Linux
   bubblewrap mount planning plus seccomp filtering.
-- `src/launch.rs`: scratch validation and hardened Unix process replacement.
+- `src/launch.rs`: scratch validation and hardened Unix process replacement, or
+  supervision when the Linux socket gate is needed.
 - `src/temporary.rs`: side-effect-free scratch selection and launch-only allocation.
 - `src/trust.rs`: descriptor-backed profile identity and ownership/mode validation.
 - `profiles/`: shipped TOML files embedded into the executable.
@@ -39,6 +40,7 @@ is a historical implementation/verification record.
   `just run --config-dir examples check --strict` when changing the gallery.
   On Linux, review ignored absent-deny warnings as well; strict mode
   intentionally fails on those filesystem-dependent warnings.
+- `tests/support/gate.rs`: Linux socket gate tests, including races and escapes.
 - `tests/support/precedence.rs`: override precedence tests shared by both host suites;
   computes expectations independently of `src/rules.rs`.
 - `tests/pi_profile.rs`: portable checks of the shipped `pi` profile.
@@ -153,8 +155,11 @@ contents change. Finish with `git diff --check` and review the diff.
   whose path is absent get no mount; the nearest existing parent decides.
 - A sandboxed program must not choose the next launch's policy. Keep absent
   configuration directories uncreatable on macOS and grants' ancestors unmovable.
-- On Linux, refuse an effective `allow_sockets` with `service_ipc=false`; seccomp
-  cannot open one socket.
+- On Linux, `allow_sockets` with `service_ipc=false` needs the socket gate in
+  `src/backend/bubblewrap/gate.rs`:
+  - Never let `socket(AF_UNIX)` continue in the kernel, and never hand out a Unix
+    socket that is unconnected or a datagram socket. Racing programs would misuse it.
+  - The bubblewrap filter may allow AF_UNIX only when the gate is installed too.
 - Linux network deny must block Unix sockets as well as TCP/UDP. A network
   namespace alone is insufficient. Keep syscall ABI checks and descriptor ownership.
 - Keep allocation/locking out of the `pre_exec` callback; descriptor enumeration
