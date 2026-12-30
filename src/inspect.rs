@@ -5,6 +5,7 @@ use crate::{
     config::{LoadedProfile, Mode, Network},
     display, environment,
     policy::{ContextPaths, Policy, path_aliases, resolve_path},
+    rules::{Access, Effect},
 };
 use anyhow::{Result, bail};
 use clap::ValueEnum;
@@ -211,12 +212,17 @@ pub fn cani(
         return environment_answer(loaded, paths, input);
     }
     let aliases = resolve_path(input, paths)?;
-    if let Some(deny) = policy
-        .deny
-        .iter()
-        .find(|d| aliases.iter().any(|p| p.starts_with(d)))
-    {
-        return Ok(answer(false, format!("denied by {}", deny.display())));
+    let access = if matches!(capability, Capability::WritePath) {
+        Access::Write
+    } else {
+        Access::Read
+    };
+    let verdict = policy.verdict(&aliases, access);
+    if let Some(deny) = verdict.rule.filter(|r| r.effect == Effect::Deny) {
+        return Ok(answer(
+            false,
+            format!("denied by {}", deny.resolved.display()),
+        ));
     }
     // Native runtime mounts and device operations are not ordinary subtree grants.
     // Give an honest indeterminate answer rather than inventing an allow/deny.
@@ -239,19 +245,14 @@ pub fn cani(
             "closed mode requires runtime.basic for execution",
         ));
     }
-    let grants: Vec<_> = if matches!(capability, Capability::WritePath) {
-        policy.write.iter().collect()
-    } else {
-        policy.read.iter().chain(&policy.write).collect()
-    };
     // Launch creates requested scratch storage before Linux mount planning, so
     // the implicit scratch grant also covers a not-yet-created directory.
     let scratch = path_aliases(&paths.temporary)?;
-    for grant in grants {
-        if aliases.iter().any(|p| p.starts_with(grant))
-            && (!cfg!(target_os = "linux")
-                || grant.try_exists()?
-                || (loaded.profile.runtime.temporary_directory && scratch.contains(grant)))
+    if let Some(rule) = verdict.rule {
+        let grant = &rule.resolved;
+        if !cfg!(target_os = "linux")
+            || grant.try_exists()?
+            || (loaded.profile.runtime.temporary_directory && scratch.contains(grant))
         {
             return Ok(answer(
                 true,
@@ -427,14 +428,18 @@ pub fn show(
         (
             "filesystem.allow_read",
             "filesystem.allow_read",
-            &policy.read,
+            &policy.paths(Effect::Allow(Access::Read)),
         ),
         (
             "filesystem.allow_write",
             "filesystem.allow_write",
-            &policy.write,
+            &policy.paths(Effect::Allow(Access::Write)),
         ),
-        ("filesystem.deny", "filesystem.deny", &policy.deny),
+        (
+            "filesystem.deny",
+            "filesystem.deny",
+            &policy.paths(Effect::Deny),
+        ),
         (
             "Ignored absent denies (Linux)",
             "filesystem.deny",

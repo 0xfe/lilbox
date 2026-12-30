@@ -442,6 +442,8 @@ sys.exit(os.waitstatus_to_exitcode(status))
 
 #[path = "support/hardening.rs"]
 mod hardening;
+#[path = "support/precedence.rs"]
+mod precedence;
 
 #[path = "fixtures/doctor.rs"]
 mod doctor;

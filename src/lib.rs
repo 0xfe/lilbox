@@ -12,5 +12,6 @@ pub mod inspect;
 pub mod launch;
 pub mod policy;
 pub mod profiles;
+pub mod rules;
 pub mod temporary;
 pub mod trust;

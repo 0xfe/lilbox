@@ -66,7 +66,13 @@ fn local_selection_precedence_integrity_and_read_only_inspection() {
         temporary::Kind::Directory
     );
     assert_eq!(paths.temporary, paths.cwd.join(".lilbox/tmp"));
-    assert!(loaded.policy(&paths).unwrap().deny.contains(&local));
+    assert!(
+        loaded
+            .policy(&paths)
+            .unwrap()
+            .paths(lilbox::rules::Effect::Deny)
+            .contains(&local)
+    );
     assert!(!paths.temporary.exists());
     assert_eq!(
         config::load_selected(&paths.config, Some(&paths.cwd), Some("permissive"), false)

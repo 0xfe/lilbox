@@ -5,6 +5,7 @@ use super::{Backend, SandboxCommand};
 use crate::{
     config::{Mode, Network},
     policy::{Policy, canonicalize_future},
+    rules::{Access, Effect},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -55,7 +56,7 @@ impl Mounts {
     /// Resolve mount targets and omit absent denies without modifying their parents.
     fn new(policy: &Policy) -> Result<Self> {
         let mut deny = BTreeSet::new();
-        for path in canonical(&policy.deny)? {
+        for path in canonical(&policy.paths(Effect::Deny))? {
             if path == Path::new("/") {
                 bail!("bubblewrap cannot deny the filesystem root");
             }
@@ -63,12 +64,12 @@ impl Mounts {
                 deny.insert(path);
             }
         }
-        let mut write = canonical(&policy.write)?;
+        let mut write = canonical(&policy.paths(Effect::Allow(Access::Write)))?;
         if let Some(path) = &policy.temporary_tmpfs {
             write.remove(&canonicalize_future(path)?);
         }
         Ok(Self {
-            read: canonical(&policy.read)?,
+            read: canonical(&policy.paths(Effect::Allow(Access::Read)))?,
             write,
             deny,
         })
@@ -163,7 +164,11 @@ fn arguments(
         // Retain symlinks such as /lib -> usr/lib. Binding both spellings as
         // independent trees could expose a denied descendant via the other one.
         let mut links = BTreeSet::new();
-        let mut pending: Vec<_> = policy.read.iter().chain(&policy.write).cloned().collect();
+        let mut pending: Vec<_> = policy
+            .paths(Effect::Allow(Access::Read))
+            .into_iter()
+            .chain(policy.paths(Effect::Allow(Access::Write)))
+            .collect();
         while let Some(path) = pending.pop() {
             for prefix in path.ancestors() {
                 if fs::symlink_metadata(prefix).is_ok_and(|m| m.file_type().is_symlink())

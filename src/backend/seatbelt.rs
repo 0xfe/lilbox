@@ -5,6 +5,7 @@ use super::{Backend, SandboxCommand};
 use crate::{
     config::{Mode, Network},
     policy::Policy,
+    rules::{Effect, Region},
 };
 use anyhow::{Context, Result, bail};
 use std::{collections::BTreeSet, fmt::Write, path::Path, process::Command};
@@ -22,6 +23,52 @@ fn quote(path: &Path) -> Result<String> {
         "\"{}\"",
         value.replace('\\', "\\\\").replace('"', "\\\"")
     ))
+}
+
+/// Emit one region's complete access, replacing anything set by its parents.
+fn region(output: &mut String, region: &Region) -> Result<()> {
+    let path = quote(&region.path)?;
+    if region.denied {
+        // Seatbelt resolves operation-specific rules ahead of a wildcard
+        // parent such as file*. Match the explicit grant operation groups
+        // too, so a broad allow_write cannot override a descendant deny.
+        writeln!(
+            output,
+            "(deny file* file-read* file-read-metadata file-write* file-write-data file-write-unlink file-map-executable file-ioctl (subpath {path}))"
+        )?;
+        // connect(2) to a named socket is a network operation, so the file
+        // rules above do not cover it.
+        writeln!(
+            output,
+            "(deny network-outbound (remote unix-socket (subpath {path})))"
+        )?;
+    }
+    // A denied region is still readable or writable when an override won. The
+    // explicit operations undo the matching ones denied by a parent region.
+    if region.write {
+        grant(
+            output,
+            "file-read* file-read-metadata file-write* file-write-data file-write-unlink file-map-executable",
+            &region.path,
+        )?;
+    } else if region.read {
+        grant(
+            output,
+            "file-read* file-read-metadata file-map-executable",
+            &region.path,
+        )?;
+    }
+    if region.socket {
+        // Finding the socket needs metadata, but not the contents of anything.
+        if !region.read {
+            grant(output, "file-read-metadata", &region.path)?;
+        }
+        writeln!(
+            output,
+            "(allow network-outbound (remote unix-socket (subpath {path})))"
+        )?;
+    }
+    Ok(())
 }
 
 /// Grant a subtree plus the ancestor metadata needed to traverse to that subtree.
@@ -49,16 +96,6 @@ impl Backend for Seatbelt {
         });
         if policy.basic_runtime {
             output.push_str(include_str!("runtime.sb"));
-        }
-        for path in &policy.read {
-            grant(&mut output, "file-read* file-map-executable", path)?;
-        }
-        for path in &policy.write {
-            grant(
-                &mut output,
-                "file-read* file-write* file-map-executable",
-                path,
-            )?;
         }
         match policy.network {
             Network::Allow => output.push_str("(allow network*)\n"),
@@ -97,27 +134,20 @@ impl Backend for Seatbelt {
             // them causes rustls-native-certs to return an empty trust store.
             output.push_str("(allow mach-lookup\n  (global-name \"com.apple.mDNSResponder\")\n  (global-name \"com.apple.trustd\")\n  (global-name \"com.apple.trustd.agent\")\n  (global-name \"com.apple.SecurityServer\")\n  (global-name \"com.apple.securityd\")\n  (global-name \"com.apple.securityd.xpc\"))\n");
         }
-        let mut ancestors = BTreeSet::new();
-        for path in &policy.deny {
-            // Seatbelt resolves operation-specific rules ahead of a wildcard
-            // parent such as file*. Match the explicit grant operation groups
-            // too, so a broad allow_write cannot override a descendant deny.
-            writeln!(
-                output,
-                "(deny file* file-read* file-read-metadata file-write* file-write-data file-write-unlink file-map-executable file-ioctl (subpath {}))",
-                quote(path)?
-            )?;
-            // connect(2) to a named socket is a network operation, so the file
-            // rules above do not cover it.
-            writeln!(
-                output,
-                "(deny network-outbound (remote unix-socket (subpath {})))",
-                quote(path)?
-            )?;
-            // Otherwise an agent could rename an allowed ancestor and access a
-            // denied child under its new name. Protect the entire ancestor chain.
-            ancestors.extend(path.ancestors().skip(1).filter(|p| p.parent().is_some()));
+        // Paths come after the network and IPC baselines so that a socket override
+        // can replace them. Regions are parent-first and the last match wins.
+        let regions = policy.regions();
+        for area in &regions {
+            region(&mut output, area)?;
         }
+        // Otherwise an agent could rename an allowed ancestor and access a
+        // denied child under its new name. Protect the entire ancestor chain.
+        let denied = policy.paths(Effect::Deny);
+        let ancestors: BTreeSet<_> = denied
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .filter(|path| path.parent().is_some())
+            .collect();
         for path in ancestors {
             writeln!(
                 output,

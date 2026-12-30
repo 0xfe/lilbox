@@ -1,7 +1,10 @@
 //! Portable permissions and path resolution shared by inspection and execution.
 //! Preserve lexical and canonical aliases so symlinks cannot bypass path denies.
 
-use crate::config::{Mode, Network, Profile};
+use crate::{
+    config::{Filesystem, Mode, Network, Profile},
+    rules::{Access, BUILT_IN_LAYER, Effect, Rule, validate_override},
+};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeSet,
@@ -30,9 +33,9 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     "~/.password-store",
     "~/.docker/config.json",
     // Docker engine sockets: API access usually allows mounting any host path.
-    // Never list /var/run/docker.sock itself. It is a symlink that dangles while
-    // Docker is stopped, and a dangling policy path refuses to launch. Connecting
-    // through it is still denied, because the kernel checks the resolved target.
+    // /var/run/docker.sock on macOS is a symlink into ~/.docker/run, so connecting
+    // through it is already denied. Listing it would only make overrides harder:
+    // they would have to beat both spellings. Linux uses /run/docker.sock.
     "~/.docker/run",
     "~/.docker/sandboxes",
     "~/.docker/mutagen",
@@ -40,6 +43,7 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     "~/.orbstack/run",
     "~/.colima",
     "~/.rd/docker.sock",
+    "/run/docker.sock",
     "~/.netrc",
     "~/.npmrc",
     "~/.pypirc",
@@ -96,12 +100,8 @@ pub struct Policy {
     pub mode: Mode,
     /// Effective network setting after mode-dependent defaults.
     pub network: Network,
-    /// Readable/executable subtrees, including lexical and canonical aliases.
-    pub read: BTreeSet<PathBuf>,
-    /// Writable subtrees, which also grant read and executable-map access.
-    pub write: BTreeSet<PathBuf>,
-    /// Exclusions that override grants and require ancestor rename protection.
-    pub deny: BTreeSet<PathBuf>,
+    /// Every path rule from the chain; `rules` decides which one wins.
+    pub rules: Vec<Rule>,
     /// Linux startup exclusions that were absent and therefore not enforced.
     pub ignored_denies: BTreeSet<PathBuf>,
     /// Whether the profile explicitly enables ordinary runtime operations.
@@ -110,6 +110,8 @@ pub struct Policy {
     pub protect_credentials: bool,
     /// Suppress Unix service IPC independently of Internet sockets.
     pub service_ipc: bool,
+    /// Layer that last set `service_ipc`; later socket overrides may beat it.
+    pub service_ipc_layer: usize,
     /// Whether macOS security/keychain services may be reached.
     pub keychain: bool,
     /// Mount a fresh Linux tmpfs here; no host directory is created or reused.
@@ -120,21 +122,55 @@ impl Policy {
     /// Snapshot missing exclusions without creating host placeholders or freezing parents.
     /// Other I/O errors still fail; missing names can become accessible later in this run.
     pub fn ignore_missing_denies(&mut self) -> Result<()> {
-        let mut retained = BTreeSet::new();
-        for path in &self.deny {
-            if path.try_exists()? {
-                retained.insert(path.clone());
+        let mut retained = Vec::new();
+        for rule in std::mem::take(&mut self.rules) {
+            if rule.effect == Effect::Deny && !rule.resolved.try_exists()? {
+                self.ignored_denies.insert(rule.resolved);
             } else {
-                self.ignored_denies.insert(canonicalize_future(path)?);
+                retained.push(rule);
             }
         }
-        self.deny = retained;
+        self.rules = retained;
         Ok(())
     }
 
-    /// Expand configured paths and add credential, config, and scratch rules.
-    /// The loader adds individual inherited profile files to the resulting deny set.
+    /// Permanently deny one of lilbox's own configuration paths.
+    pub fn protect(&mut self, path: &Path) -> Result<()> {
+        self.rules.push(Rule {
+            locked: true,
+            ..rule(
+                path,
+                Effect::Deny,
+                BUILT_IN_LAYER,
+                "configuration",
+                "mandatory configuration protection",
+            )?
+        });
+        Ok(())
+    }
+
+    /// Resolve a standalone profile; inherited ones need `resolve_layers`.
     pub fn resolve(profile: &Profile, paths: &ContextPaths) -> Result<Self> {
+        let layer = Layer {
+            origin: "profile".into(),
+            filesystem: profile.filesystem.clone(),
+            sets_network: profile.network.is_some(),
+            sets_service_ipc: true,
+        };
+        Self::resolve_layers(profile, &[layer], ("built-in", "built-in"), paths)
+    }
+
+    /// Collect rules from each profile, root first, then built-in and scratch rules.
+    /// `profile` holds the merged settings; `origins` label where credential
+    /// protection and scratch storage were configured. The loader separately
+    /// protects individual inherited profile files.
+    pub fn resolve_layers(
+        profile: &Profile,
+        layers: &[Layer],
+        origins: (&str, &str),
+        paths: &ContextPaths,
+    ) -> Result<Self> {
+        let last = |set: fn(&Layer) -> bool| layers.iter().rposition(set).map_or(0, |i| i + 1);
         let mut policy = Self {
             mode: profile.mode,
             network: profile.network.unwrap_or(if profile.mode == Mode::Open {
@@ -142,40 +178,47 @@ impl Policy {
             } else {
                 Network::Deny
             }),
-            read: BTreeSet::new(),
-            write: BTreeSet::new(),
-            deny: BTreeSet::new(),
+            rules: Vec::new(),
             ignored_denies: BTreeSet::new(),
             basic_runtime: profile.runtime.basic,
             protect_credentials: profile.filesystem.protect_credentials,
             service_ipc: profile.runtime.service_ipc,
+            service_ipc_layer: last(|l| l.sets_service_ipc),
             keychain: profile.runtime.keychain,
             temporary_tmpfs: None,
         };
-        for (inputs, output) in [
-            (&profile.filesystem.allow_read, &mut policy.read),
-            (&profile.filesystem.allow_write, &mut policy.write),
-            (&profile.filesystem.deny, &mut policy.deny),
-        ] {
-            for input in inputs {
-                output.extend(resolve_path(input, paths)?);
+        for (index, layer) in layers.iter().enumerate() {
+            for (field, inputs, effect) in layer.filesystem.rules() {
+                for input in inputs {
+                    policy.rules.push(rule(
+                        &expand_path(input, paths)?,
+                        effect,
+                        index + 1,
+                        field,
+                        &layer.origin,
+                    )?);
+                }
             }
         }
+        let credentials = credential_rules(paths, origins.0)?;
         if policy.protect_credentials {
-            for input in CREDENTIAL_PATHS {
-                policy.deny.extend(resolve_path(input, paths)?);
-            }
+            policy.rules.extend(credentials.iter().cloned());
         }
         // Protect configuration against changes that weaken later runs. Linux
         // omits this exclusion if the directory is absent at startup.
-        policy.deny.extend(path_aliases(&paths.config)?);
+        policy.protect(&paths.config)?;
         // Protect an existing project policy even when -p selected another profile.
         // Linux's documented absent-deny limitation also applies to this pathname.
-        policy
-            .deny
-            .extend(path_aliases(&paths.cwd.join(".lilbox/profile.toml"))?);
+        policy.protect(&paths.cwd.join(".lilbox/profile.toml"))?;
+        policy.validate_overrides(&credentials, last(|l| l.sets_network))?;
         if profile.runtime.temporary_directory {
-            policy.write.extend(path_aliases(&paths.temporary)?);
+            policy.rules.push(rule(
+                &paths.temporary,
+                Effect::Allow(Access::Write),
+                BUILT_IN_LAYER,
+                "runtime.temporary_directory",
+                origins.1,
+            )?);
             let mut scratch_paths = paths.clone();
             if cfg!(target_os = "linux")
                 && crate::temporary::select(profile, &mut scratch_paths)?
@@ -186,6 +229,91 @@ impl Policy {
         }
         Ok(policy)
     }
+
+    /// Refuse overrides that could never work, rather than silently ignoring them.
+    fn validate_overrides(&self, credentials: &[Rule], network_layer: usize) -> Result<()> {
+        // Include the inventory even when disabled; see `validate_override`.
+        let denies: Vec<_> = self.denies().chain(credentials).cloned().collect();
+        for rule in self.overrides() {
+            validate_override(rule, &denies, self.service_ipc).map_err(anyhow::Error::msg)?;
+            // A child may turn networking off under an inherited socket override,
+            // but one profile asking for both is a mistake.
+            if rule.effect == Effect::Override(Access::Socket)
+                && self.network == Network::Deny
+                && rule.layer >= network_layer
+            {
+                bail!(
+                    "{} {}: network = \"deny\" blocks all sockets; set network = \"allow\"",
+                    rule.field,
+                    rule.written.display()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One profile's own path rules, before merging, for precedence decisions.
+#[derive(Debug)]
+pub struct Layer {
+    /// Profile label shown in explanations.
+    pub origin: String,
+    /// Only the lists written in this profile, not inherited ones.
+    pub filesystem: Filesystem,
+    /// Whether this profile sets `network` explicitly.
+    pub sets_network: bool,
+    /// Whether this profile sets `runtime.service_ipc` explicitly.
+    pub sets_service_ipc: bool,
+}
+
+/// Resolve one expanded path into a rule, following existing symlinks.
+fn rule(
+    path: &Path,
+    effect: Effect,
+    layer: usize,
+    field: &'static str,
+    origin: &str,
+) -> Result<Rule> {
+    let (written, resolved) = spellings(path)?;
+    Ok(Rule {
+        effect,
+        written,
+        resolved,
+        layer,
+        locked: false,
+        field,
+        origin: origin.into(),
+    })
+}
+
+/// Build the credential inventory as the earliest layer.
+fn credential_rules(paths: &ContextPaths, origin: &str) -> Result<Vec<Rule>> {
+    CREDENTIAL_PATHS
+        .iter()
+        .map(|input| {
+            let path = expand_path(input, paths)?;
+            let effect = Effect::Deny;
+            let field = "filesystem.protect_credentials";
+            // Service sockets are often symlinks that dangle while the service is
+            // stopped. That is normal for this fixed list, so deny the link itself.
+            // Links in the home directory still fail: their future target matters.
+            if input.starts_with('/')
+                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
+                && !path.try_exists()?
+            {
+                return Ok(Rule {
+                    effect,
+                    written: path.clone(),
+                    resolved: path,
+                    layer: BUILT_IN_LAYER,
+                    locked: false,
+                    field,
+                    origin: origin.into(),
+                });
+            }
+            rule(&path, effect, BUILT_IN_LAYER, field, origin)
+        })
+        .collect()
 }
 
 /// Require text paths because native policy renderers serialize them as text.
@@ -228,6 +356,12 @@ pub fn expand_path(input: &str, paths: &ContextPaths) -> Result<PathBuf> {
 /// descendants of existing symlinks. Reject .. rather than changing its meaning
 /// when it follows a symlink.
 pub fn path_aliases(path: &Path) -> Result<BTreeSet<PathBuf>> {
+    let (lexical, canonical) = spellings(path)?;
+    Ok(BTreeSet::from([lexical, canonical]))
+}
+
+/// Validate a path and return it as written, then with symlinks resolved.
+fn spellings(path: &Path) -> Result<(PathBuf, PathBuf)> {
     let text = path_text(path)?;
     if !path.is_absolute()
         || text.chars().any(char::is_control)
@@ -241,7 +375,7 @@ pub fn path_aliases(path: &Path) -> Result<BTreeSet<PathBuf>> {
     let lexical: PathBuf = path.components().collect();
     let canonical = canonicalize_future(&lexical)?;
     path_text(&canonical)?;
-    Ok(BTreeSet::from([lexical, canonical]))
+    Ok((lexical, canonical))
 }
 
 /// Resolve existing symlink ancestors while retaining nonexistent suffixes.
@@ -283,8 +417,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.network, Network::Deny);
-        assert!(p.read.is_empty() && p.write.is_empty() && !p.basic_runtime);
-        assert!(p.deny.contains(&paths.config));
+        assert!(p.rules.iter().all(|r| r.effect == Effect::Deny) && !p.basic_runtime);
+        assert!(p.paths(Effect::Deny).contains(&paths.config));
         assert!(resolve_path("../escape", &paths).is_err());
         assert!(resolve_path("${OTHER}/key", &paths).is_err());
         assert!(resolve_path("~someone/key", &paths).is_err());

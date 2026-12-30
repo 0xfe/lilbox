@@ -620,6 +620,8 @@ fn inherited_profiles_enforce_merged_permissions_and_protect_all_sources() {
 
 #[path = "support/hardening.rs"]
 mod hardening;
+#[path = "support/precedence.rs"]
+mod precedence;
 
 #[path = "fixtures/doctor.rs"]
 mod doctor;

@@ -7,7 +7,10 @@ use std::{collections::BTreeSet, fs, io::Write, path::Path};
 
 /// Enumerate global TOML names alongside the three embedded starters.
 pub fn names(directory: &Path) -> Result<BTreeSet<String>> {
-    let mut names = BTreeSet::from(["default".into(), "isolated".into(), "permissive".into()]);
+    let mut names = config::SHIPPED_PROFILES
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect::<BTreeSet<_>>();
     match fs::read_dir(directory) {
         Ok(entries) => {
             for entry in entries {

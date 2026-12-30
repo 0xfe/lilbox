@@ -1,6 +1,7 @@
 //! Strict profile parsing, inheritance/provenance, and source validation.
 //! Merge raw TOML before applying defaults so omitted child fields stay omitted.
 
+use crate::rules::{Access, Effect};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::{
@@ -21,6 +22,21 @@ pub const PERMISSIVE_PROFILE: &str = include_str!("../profiles/permissive.toml")
 pub const ISOLATED_PROFILE: &str = include_str!("../profiles/macos/isolated.toml");
 #[cfg(not(target_os = "macos"))]
 pub const ISOLATED_PROFILE: &str = include_str!("../profiles/linux/isolated.toml");
+
+/// Every shipped profile with its embedded text, used when its file is absent.
+pub const SHIPPED_PROFILES: &[(&str, &str)] = &[
+    ("default", DEFAULT_PROFILE),
+    ("permissive", PERMISSIVE_PROFILE),
+    ("isolated", ISOLATED_PROFILE),
+];
+
+/// Look up the embedded text of a shipped profile by exact name.
+pub fn embedded_profile(name: &str) -> Option<&'static str> {
+    SHIPPED_PROFILES
+        .iter()
+        .find(|(shipped, _)| *shipped == name)
+        .map(|(_, text)| *text)
+}
 
 /// Baseline permissions before explicit grants, denies, and runtime capabilities.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -68,8 +84,8 @@ pub struct Profile {
     pub runtime: Runtime,
 }
 
-/// Unexpanded path rules; explicit denies take precedence over all grants.
-#[derive(Debug, Deserialize)]
+/// Unexpanded path rules; denies beat all grants except qualifying overrides.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Filesystem {
     /// Add the shared credential/private-path deny list; enabled by default.
@@ -80,6 +96,50 @@ pub struct Filesystem {
     pub allow_write: Vec<String>,
     /// Subtrees excluded even when covered by a broader grant.
     pub deny: Vec<String>,
+    /// Exceptions to denies from the same or an earlier profile.
+    #[serde(rename = "override")]
+    pub overrides: Overrides,
+}
+
+impl Filesystem {
+    /// Every path list with its configuration key and effect.
+    pub fn rules(&self) -> [(&'static str, &[String], Effect); 6] {
+        use Access::{Read, Socket, Write};
+        use Effect::{Allow, Deny, Override};
+        let exceptions = &self.overrides;
+        [
+            ("filesystem.allow_read", &self.allow_read, Allow(Read)),
+            ("filesystem.allow_write", &self.allow_write, Allow(Write)),
+            ("filesystem.deny", &self.deny, Deny),
+            (
+                "filesystem.override.allow_read",
+                &exceptions.allow_read,
+                Override(Read),
+            ),
+            (
+                "filesystem.override.allow_write",
+                &exceptions.allow_write,
+                Override(Write),
+            ),
+            (
+                "filesystem.override.allow_sockets",
+                &exceptions.allow_sockets,
+                Override(Socket),
+            ),
+        ]
+    }
+}
+
+/// Grants that may beat a deny; see `rules::Rule::beats` for the exact condition.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Overrides {
+    /// Denied subtrees to make readable again.
+    pub allow_read: Vec<String>,
+    /// Denied subtrees to make writable again; includes reading.
+    pub allow_write: Vec<String>,
+    /// Unix sockets, or directories of them, to make connectable again.
+    pub allow_sockets: Vec<String>,
 }
 
 impl Default for Filesystem {
@@ -90,6 +150,7 @@ impl Default for Filesystem {
             allow_read: vec![],
             allow_write: vec![],
             deny: vec![],
+            overrides: Overrides::default(),
         }
     }
 }
@@ -218,18 +279,47 @@ pub struct SourceDocument {
     pub fields: toml::Value,
 }
 
+impl SourceDocument {
+    /// Profile name as shown in origins, marking embedded fallbacks.
+    pub fn label(&self) -> String {
+        format!(
+            "{}{}",
+            self.name,
+            if self.embedded { " (embedded)" } else { "" }
+        )
+    }
+}
+
 impl LoadedProfile {
     /// Resolve permissions and deny every source file, including symlink targets.
     pub fn policy(&self, paths: &crate::policy::ContextPaths) -> Result<crate::policy::Policy> {
-        let mut policy = crate::policy::Policy::resolve(&self.profile, paths)?;
-        self.revalidate()?;
-        for identity in &self.identities {
-            policy
-                .deny
-                .extend(crate::policy::path_aliases(&identity.target)?);
+        let mut layers = Vec::new();
+        for document in &self.documents {
+            // Each document already passed schema validation when it was read.
+            let own: Profile = document.fields.clone().try_into()?;
+            let sets = |table: &str, key: &str| {
+                let table = document.fields.get(table);
+                table.is_some_and(|t| t.get(key).is_some())
+            };
+            layers.push(crate::policy::Layer {
+                origin: document.label(),
+                filesystem: own.filesystem,
+                sets_network: own.network.is_some(),
+                sets_service_ipc: sets("runtime", "service_ipc"),
+            });
         }
-        for source in &self.sources {
-            policy.deny.extend(crate::policy::path_aliases(source)?);
+        let credentials = self.origin("filesystem.protect_credentials", None);
+        let scratch = self.origin("runtime.temporary_directory", None);
+        let mut policy = crate::policy::Policy::resolve_layers(
+            &self.profile,
+            &layers,
+            (&credentials, &scratch),
+            paths,
+        )?;
+        self.revalidate()?;
+        let targets = self.identities.iter().map(|identity| &identity.target);
+        for source in targets.chain(&self.sources) {
+            policy.protect(source)?;
         }
         #[cfg(target_os = "linux")]
         policy.ignore_missing_denies()?;
@@ -284,11 +374,7 @@ impl LoadedProfile {
                 _ => false,
             };
             if matches {
-                found = Some(format!(
-                    "{}{}",
-                    document.name,
-                    if document.embedded { " (embedded)" } else { "" }
-                ));
+                found = Some(document.label());
                 if item.is_some() {
                     break;
                 }
@@ -410,13 +496,9 @@ impl Resolver<'_> {
                             .downcast_ref::<std::io::Error>()
                             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
                         && fs::symlink_metadata(&path).is_err()
-                        && matches!(name, "default" | "permissive" | "isolated") =>
+                        && embedded_profile(name).is_some() =>
                 {
-                    let source = match name {
-                        "default" => DEFAULT_PROFILE,
-                        "permissive" => PERMISSIVE_PROFILE,
-                        _ => ISOLATED_PROFILE,
-                    };
+                    let source = embedded_profile(name).unwrap();
                     (source.to_owned(), true, path.clone())
                 }
                 Err(error) => {
@@ -694,7 +776,7 @@ mod inheritance_tests {
         let policy = loaded.policy(&paths).unwrap();
         assert!(
             policy
-                .deny
+                .paths(crate::rules::Effect::Deny)
                 .contains(&fs::canonicalize(root.path().join("outside.toml")).unwrap())
         );
     }

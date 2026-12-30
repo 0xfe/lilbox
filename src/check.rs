@@ -5,6 +5,7 @@ use crate::{
     config::{Mode, Network},
     environment,
     policy::{ContextPaths, Policy, resolve_path},
+    rules::Effect,
 };
 use anyhow::{Context, Result};
 use std::{collections::BTreeSet, fs, path::Path};
@@ -143,11 +144,11 @@ pub fn analyze_with_options(
         names.insert(name.to_owned());
     } else {
         // Include the embedded fallback even when no configuration directory exists.
-        names.extend([
-            "default".to_owned(),
-            "permissive".to_owned(),
-            "isolated".to_owned(),
-        ]);
+        names.extend(
+            config::SHIPPED_PROFILES
+                .iter()
+                .map(|(name, _)| (*name).to_owned()),
+        );
         if fs::symlink_metadata(paths.cwd.join(".lilbox/profile.toml")).is_ok() {
             names.insert(".lilbox/profile.toml".into());
         }
@@ -369,14 +370,14 @@ fn check_filesystem(
                 }
             };
             if let Some(deny) = policy
-                .deny
+                .paths(Effect::Deny)
                 .iter()
                 .find(|deny| aliases.iter().any(|p| p.starts_with(deny)))
             {
                 report.add(Severity::Warning, name, format!("{field} {grant:?} is blocked by deny {}; deny wins, remove the grant or revise its source restriction", deny.display()));
             } else {
                 let count = policy
-                    .deny
+                    .paths(Effect::Deny)
                     .iter()
                     .filter(|deny| aliases.iter().any(|p| deny.starts_with(p)))
                     .count();
@@ -404,7 +405,7 @@ fn check_filesystem(
         if required {
             if let Ok(aliases) = crate::policy::path_aliases(path) {
                 if let Some(deny) = policy
-                    .deny
+                    .paths(Effect::Deny)
                     .iter()
                     .find(|d| aliases.iter().any(|p| p.starts_with(d)))
                 {
