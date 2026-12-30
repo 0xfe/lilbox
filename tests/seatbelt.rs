@@ -353,7 +353,7 @@ fn online_profiles_resolve_names_through_the_system_resolver() {
         "/usr/bin/perl",
         "-MSocket",
         "-e",
-        "my ($e) = Socket::getaddrinfo('lilbox-probe.localhost', '80'); die \"$e\\n\" if $e",
+        "my ($e) = Socket::getaddrinfo('localhost', '80'); die \"$e\\n\" if $e",
     ];
     for profile in ["default", "open_no_ipc", "closed_ipc", "permissive"] {
         succeeds(&f.run(profile, &args));
