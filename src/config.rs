@@ -23,11 +23,19 @@ pub const ISOLATED_PROFILE: &str = include_str!("../profiles/macos/isolated.toml
 #[cfg(not(target_os = "macos"))]
 pub const ISOLATED_PROFILE: &str = include_str!("../profiles/linux/isolated.toml");
 
+/// Pi coding agent profile; state handling differs because Linux cannot grant
+/// writing a lock file that does not exist yet beside read-only settings.
+#[cfg(target_os = "macos")]
+pub const PI_PROFILE: &str = include_str!("../profiles/macos/pi.toml");
+#[cfg(not(target_os = "macos"))]
+pub const PI_PROFILE: &str = include_str!("../profiles/linux/pi.toml");
+
 /// Every shipped profile with its embedded text, used when its file is absent.
 pub const SHIPPED_PROFILES: &[(&str, &str)] = &[
     ("default", DEFAULT_PROFILE),
     ("permissive", PERMISSIVE_PROFILE),
     ("isolated", ISOLATED_PROFILE),
+    ("pi", PI_PROFILE),
 ];
 
 /// Look up the embedded text of a shipped profile by exact name.
