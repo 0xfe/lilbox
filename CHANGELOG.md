@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-30
 
 - Add `[filesystem.override]` with `allow_read`, `allow_write`, and `allow_sockets`
   to make exceptions to denies. An override must be at least as specific as the deny
