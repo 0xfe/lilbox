@@ -21,6 +21,8 @@ is a historical implementation/verification record.
   and provenance tracking.
 - `src/check.rs`: read-only profile discovery and configuration/precedence diagnostics.
 - `src/policy.rs`: portable policy, path expansion/canonicalization, credential list.
+- `src/rules.rs`: rule precedence, override validation, and parent-first regions that
+  both backends and `cani` use.
 - `src/profiles.rs`: profile inventory, spelling suggestions, and project-only creation.
 - `src/doctor.rs`: real startup probe and actionable host/configuration diagnostics.
 - `src/discovery.rs`: optional bounded filename-only project-secret inventory.
@@ -37,6 +39,9 @@ is a historical implementation/verification record.
   `just run --config-dir examples check --strict` when changing the gallery.
   On Linux, review ignored absent-deny warnings as well; strict mode
   intentionally fails on those filesystem-dependent warnings.
+- `tests/support/precedence.rs`: override precedence tests shared by both host suites;
+  computes expectations independently of `src/rules.rs`.
+- `tests/pi_profile.rs`: portable checks of the shipped `pi` profile.
 - `tests/bubblewrap.rs`: actual Linux enforcement; needs bubblewrap 0.6.3+,
   permitted user namespaces/seccomp, Python 3, and public CA certificates.
 - `tests/seatbelt.rs`: actual macOS enforcement tests; `tests/fixtures/trust_roots.c`
@@ -72,8 +77,9 @@ The installer copies missing shipped profiles and AGENTS.md from the verified
 release archive. Existing files get individual overwrite prompts; decline/no
 terminal writes inactive versioned alternatives. `--overwrite-profiles` explicitly
 replaces regular shipped files. Custom named profiles are preserved.
-Default inherits isolated; all three profiles have embedded fallbacks.
-`profiles/macos/` and `profiles/linux/` contain the native closed starters. The
+Default and pi inherit isolated; all four profiles have embedded fallbacks.
+`profiles/macos/` and `profiles/linux/` contain the native closed starters. Keep the
+`environment.keep` lists of both `pi.toml` files equal. The
 binary embeds its native fallbacks; the installer copies the matching platform
 files from the archive. CWD/.lilbox/profile.toml overrides default unless -p is set.
 `init --project` creates only local policy with no-clobber publication; it does not
@@ -116,9 +122,17 @@ contents change. Finish with `git diff --check` and review the diff.
 
 - Never retry a failed sandbox launch without confinement.
 - Pass executable arguments directly; do not concatenate a shell command.
-- Preserve explicit-deny precedence, canonical/lexical path protection, and
-  protection against renaming ancestors of denied paths. Seatbelt operation
-  specificity matters; a generic `file*` deny alone is insufficient.
+- Preserve rule precedence: tightening is free; loosening needs `override`. A deny
+  beats every ordinary grant. An override beats a deny only when it is at least as
+  specific and from the same or a later profile. Keep these safeguards:
+  - lilbox configuration rules are locked; nothing overrides them.
+  - An override's written path must be inside the deny, not only its resolved path.
+    Otherwise a symlink could carry it to another denied path at the next launch.
+  - Useless or contradictory overrides are errors. Never ignore them silently.
+  - Decide precedence only in `src/rules.rs`, never in a backend.
+- Preserve canonical/lexical path protection and protection against renaming
+  ancestors of denied paths. Seatbelt operation specificity matters; a generic
+  `file*` deny alone is insufficient.
 - Keep configuration paths protected, including all inherited and individually
   symlinked profiles. Preserve explicit child overrides, additive lists, deferred
   schema defaults, and cycle/depth rejection.
@@ -135,7 +149,10 @@ contents change. Finish with `git diff --check` and review the diff.
 - On Linux, ignore absent deny paths at startup and report at most three plus a
   remainder count. Do not create placeholders or freeze their parent directories.
   Names created later may be accessible. Existing denies retain precedence and
-  ancestor protection. Apply mounts parent-first and denies last; preserve aliases.
+  ancestor protection. Apply regions parent-first; preserve aliases. An override
+  whose target is absent stays denied.
+- On Linux, refuse an effective `allow_sockets` with `service_ipc=false`; seccomp
+  cannot open one socket.
 - Linux network deny must block Unix sockets as well as TCP/UDP. A network
   namespace alone is insufficient. Keep syscall ABI checks and descriptor ownership.
 - Keep allocation/locking out of the `pre_exec` callback; descriptor enumeration

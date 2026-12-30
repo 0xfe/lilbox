@@ -38,8 +38,8 @@ lilbox -p isolated check --strict
   selects one global chain. It creates no directories or files.
 - `--strict` fails on warnings, including open filesystem + online + inherited
   environment and Linux's ignored missing denies.
-- `cani read-path|write-path|execute-path|read-env|network` is static analysis.
-  Exit 0 means allowed; exit 1 means denied, indeterminate, or invalid.
+- `cani read-path|write-path|execute-path|connect-socket|read-env|network` is static
+  analysis. `connect-socket PATH` answers for one Unix socket. Exit 0 means allowed; exit 1 means denied, indeterminate, or invalid.
 - `cani` does not execute, access the queried resource, or test connectivity.
   Host permissions, executable dependencies, and native operation rules still apply.
 - Assignment values are never printed. Colors honor `--color`, `NO_COLOR`, and `TERM`.
@@ -72,6 +72,7 @@ lilbox doctor claude    # locate without executing claude
 | Backend | Requires an executable native launcher at its fixed system path. |
 | Actual startup | Runs `/usr/bin/true` through embedded `isolated` policy with disposable HOME/CWD/config. Linux exercises user/mount/PID/network namespaces, seccomp, and private tmpfs; macOS exercises Seatbelt. |
 | Configuration | Loads the selected chain with normal trust rules, validates scratch paths, renders policy, and builds the filtered environment. |
+| Name resolution | macOS: resolves `lilbox-probe.localhost` inside the selected profile when it is online. Linux: checks that `/etc/resolv.conf` is readable there. |
 | Executable | Searches the filtered PATH or explicit path, checks host executability, and reports static execute permission. Never runs the requested program. |
 
 - Failures include a remedy; independent checks continue. Exit 1 means a failure.
@@ -137,21 +138,22 @@ cannot establish that its content is safe or stop a malicious same-UID writer.
 
 ## Shipped profile comparison
 
-The installer copies the native platform's files as `default.toml` and `isolated.toml`.
-All three shipped profile names have embedded fallbacks. Archives contain both
-[macOS](../profiles/macos/default.toml) and [Linux](../profiles/linux/default.toml)
-configurations; the executable selects at compile time.
+The installer copies the native platform's `default.toml`, `isolated.toml`, and
+`pi.toml`, plus the shared `permissive.toml`. All four names have embedded fallbacks.
+Archives contain both [macOS](../profiles/macos/default.toml) and
+[Linux](../profiles/linux/default.toml) configurations; the executable selects at
+compile time.
 
-| Setting | `default` | `isolated` | `permissive` |
-| --- | --- | --- | --- |
-| Parent | `isolated` | None | None |
-| `mode` | `closed` | `closed` | `open` |
-| `network` | `allow` | `deny` | `allow` |
-| `environment.inherit` | `false` | `false` | `true` |
-| `runtime.basic` | `true` | `true` | `false`; open baseline supplies runtime operations |
-| `runtime.service_ipc` | `false` | `false` | `true` |
-| `runtime.temp_dir` | `auto` | `auto` | `system` |
-| `filesystem.protect_credentials` | `true` | `true` | `true` |
+| Setting | `default` | `isolated` | `permissive` | `pi` |
+| --- | --- | --- | --- | --- |
+| Parent | `isolated` | None | None | `isolated` |
+| `mode` | `closed` | `closed` | `open` | `closed` |
+| `network` | `allow` | `deny` | `allow` | `allow` |
+| `environment.inherit` | `false` | `false` | `true` | `false` |
+| `runtime.basic` | `true` | `true` | `false`; open baseline supplies runtime operations | `true` |
+| `runtime.service_ipc` | `false` | `false` | `true` | `false` |
+| `runtime.temp_dir` | `auto` | `auto` | `system` | `auto` |
+| `filesystem.protect_credentials` | `true` | `true` | `true` | `true` |
 
 Existing installed profiles are preserved until explicitly replaced. Upgrading the
 binary alone does not convert an old open default into the new closed default.
@@ -186,6 +188,69 @@ A custom CA variable also needs a read grant for its referenced bundle.
 `permissive` remains the explicit broad-access option. It permits unrelated host
 files except protected paths, service IPC, and the system temporary directory.
 
+### The pi profile
+
+`pi` runs the [pi coding agent](https://pi.dev):
+
+```sh
+lilbox -p pi pi
+```
+
+Pi's launcher, releases, extensions, settings, and model configuration can run code
+the next time pi starts, even outside the sandbox. The profile keeps them read-only.
+
+| Access | macOS | Linux |
+| --- | --- | --- |
+| Read-only | `~/.pi/agent`, including saved logins. | `~/.pi/agent/bin` and `~/.pi/agent/install`. The rest of `~/.pi/agent` is not visible. |
+| Pi state writes | `sessions`, `models-store.json`, and four `*.lock` paths in `~/.pi/agent`. | `~/.pi/lilbox`, a separate agent directory set with `PI_CODING_AGENT_DIR`. |
+| First use | Run `pi` once outside lilbox, and log in there. | `mkdir -p -m 700 ~/.pi/lilbox`, then `/login` inside the sandbox. |
+| Settings changes | Outside lilbox. | Inside lilbox; they apply to sandboxed pi only. |
+| `pi update` | Outside lilbox. | Outside lilbox. |
+
+Why the platforms differ:
+
+- Pi creates a lock file beside `settings.json`, `auth.json`, and `trust.json`, even
+  to read them. Without the locks, pi does not start.
+- macOS can grant a lock path before it exists. A Linux mount cannot.
+- **Linux:** never point unsandboxed pi at `~/.pi/lilbox`. A sandboxed program can
+  write extensions there, which would then run unconfined. They also load in later
+  sandboxed runs, in any project.
+
+Both platforms also grant:
+
+- **Reads:** `~/.local/bin`, `~/.agents/skills`, `~/.gitconfig`, and `~/.config/git`.
+- **Node reads:** `~/.local/share/pi-node`, `~/.nvm`, `~/.volta`, and `~/.npm-global`,
+  plus `/opt/homebrew` on macOS or `/opt` on Linux.
+- **macOS tool reads:** `/Library/Developer` and Xcode's developer directory.
+- **Variables:** PATH, `TERM_PROGRAM`, `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, proxy and
+  CA settings, and the API-key variables of pi's model providers.
+
+Limits:
+
+- Commands that pi runs can read every kept key. On macOS they can also read the
+  logins saved in `~/.pi/agent/auth.json`. Networking is unrestricted.
+- Provider keys are listed by name. `*_API_KEY` would also pass unrelated keys.
+- **macOS:** a hostile program can replace `sessions` or a lock path with a link to a
+  read-only path. The next launch then grants writing there. See
+  [symlinks in granted directories](security.md#symlinks-in-granted-directories).
+- AWS, Cloudflare, and Google service-account credentials are not kept. They usually
+  control a whole cloud account.
+- Language toolchains and package caches are not granted.
+
+Add what you need in a child profile, for example `~/.config/lilbox/my-pi.toml`:
+
+```toml
+version = 1
+extends = "pi"
+
+[filesystem]
+allow_read = ["~/.rustup", "~/.cargo/bin"]
+allow_write = ["~/.cargo/registry", "~/.cargo/git"]
+
+[environment]
+keep = ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"]
+```
+
 ### Basic runtime grants
 
 `runtime.basic=true` enables ordinary process execution in closed mode:
@@ -206,6 +271,7 @@ Never grant all of `/System` on macOS: it includes `/System/Volumes/Data`.
 | `allow_read` | Read and executable mapping for each subtree. |
 | `allow_write` | Read, executable mapping, and modification for each subtree. |
 | `deny` | Exclude a subtree even beneath a broader grant. |
+| `override.allow_read`, `override.allow_write`, `override.allow_sockets` | Make an exception to a deny. See [rule precedence](#rule-precedence). |
 | `protect_credentials` | Add the maintained credential-path inventory. |
 
 Paths support absolute paths, `~/`, `${HOME}`, `${CWD}`, and CWD-relative paths.
@@ -213,6 +279,104 @@ No filesystem globbing, arbitrary variable expansion, `~otheruser`, or `..`.
 Empty paths, control characters, invalid UTF-8, and dangling symlinks fail.
 Lexical and canonical aliases are protected. Existing denies also protect their
 ancestors against rename/removal. Pre-existing hard-link aliases are not tracked.
+
+### Rule precedence
+
+**Tightening is free; loosening needs `override`.**
+
+- A deny beats every ordinary `allow_read` and `allow_write`, however specific or late.
+- An override beats a deny only when both conditions hold:
+  1. **Specific:** its path is the denied path, or is inside it.
+  2. **Same or later:** it comes from the same profile, or from a child of it.
+- Profiles order from the root parent to the selected child. Built-in credential
+  rules come before every profile, so any profile can override them.
+
+| Deny | Override | Result |
+| --- | --- | --- |
+| `~/x` in the parent | `~/x/y` in the child | `~/x/y` opens; the rest of `~/x` stays denied. |
+| `~/x` in the parent | `~/x` in the child | `~/x` opens. |
+| `~/x` in the child | `~/x/y` in the parent | Denied. The later deny wins, even though it is broader. |
+| `~/x` | `~/x/y` in the same profile | `~/x/y` opens. |
+| `~/x` | `~/x` in the same profile | Error: the profile contradicts itself. |
+| `~/x/y` | `~/x` | `~/x/y` stays denied. Error if no deny covers `~/x` itself. |
+| lilbox configuration | Any | Error. Configuration can never be overridden. |
+
+An override is also an ordinary grant: it opens the path in closed mode too.
+
+| Key in `[filesystem.override]` | Reopens |
+| --- | --- |
+| `allow_read` | Reading and executable mapping. |
+| `allow_write` | Reading, executable mapping, and modification. |
+| `allow_sockets` | Connecting to a Unix socket, or to every socket in a directory. |
+
+#### Example: reopen one file
+
+Read `known_hosts` while the keys beside it stay denied:
+
+```toml
+# ssh-hosts.toml
+version = 1
+extends = "default"
+
+[filesystem.override]
+allow_read = ["~/.ssh/known_hosts"]
+```
+
+#### Example: reopen Docker
+
+**Docker access usually means host file access:** a container can mount any host path.
+
+```toml
+version = 1
+extends = "default"
+
+[filesystem.override]
+allow_sockets = ["~/.docker/run/docker.sock"]  # Docker Desktop on macOS
+```
+
+The `docker` command needs more grants. See the complete
+[docker.toml](../examples/docker.toml), including the Linux settings.
+
+#### Example: deny again in a child
+
+A child of `ssh-hosts` closes the file again. It needs no keyword:
+
+```toml
+version = 1
+extends = "ssh-hosts"
+
+[filesystem]
+deny = ["~/.ssh"]
+```
+
+#### Rejected and inert overrides
+
+These are errors in `check` and at launch:
+
+- No deny covers the path. Use the ordinary allow list instead. Exception:
+  `service_ipc = false` closes every socket, so `allow_sockets` can then name any path.
+- The path is broader than the denied path.
+- The path reaches a denied path only through a symlink. Write the denied path itself.
+- `allow_sockets` while the same or an earlier profile sets `network = "deny"`.
+
+An override never follows a symlink out of the denied path that it is written in.
+It then has no effect. Otherwise a sandboxed program could replace a reopened
+directory with a link, and the next launch would expose the link's target.
+
+`lilbox check` reports overrides that have no effect. `profile show` lists overrides,
+and `profile cani` names the rule that decides a path.
+
+#### Platform differences
+
+| Topic | macOS | Linux |
+| --- | --- | --- |
+| `allow_sockets` grants | Connecting only, not reading files. | Connecting and reading: a socket is reachable exactly when its path is visible. |
+| With `service_ipc = false` | Works, and opens only the listed sockets. | Refused at launch. The syscall filter cannot open one socket. |
+| Target absent at startup | Works once it exists. | Stays denied for that run. |
+| Socket recreated after launch | Works. | Not picked up. Override its directory instead. |
+
+On both platforms, a **later** profile's `service_ipc = false` or `network = "deny"`
+closes sockets that a parent opened.
 
 ### Shared filesystem restrictions
 
@@ -224,7 +388,7 @@ The complete inventory is [CREDENTIAL_PATHS](../src/policy.rs). It covers:
 | Password stores | 1Password, desktop keyrings, KWallet, `~/.password-store`, `~/Private` |
 | Developer credentials | `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, Vault/Terraform credentials |
 | Rust/JVM | `.cargo/credentials`, `.cargo/credentials.toml`, `.gradle/gradle.properties`, `.m2/settings.xml` |
-| Docker engine sockets | `~/.docker/run`, `~/.docker/sandboxes`, `~/.docker/mutagen`, Docker Desktop's container data, `~/.orbstack/run`, `~/.colima`, `~/.rd/docker.sock` |
+| Docker engine sockets | `/run/docker.sock`, `~/.docker/run`, `~/.docker/sandboxes`, `~/.docker/mutagen`, Docker Desktop's container data, `~/.orbstack/run`, `~/.colima`, `~/.rd/docker.sock` |
 | Containers/sync | `.docker/config.json`, `.config/containers/auth.json`, `.config/rclone/rclone.conf` |
 | Python | Poetry auth and pip configuration in Linux/macOS conventional locations |
 | Encryption | `.config/sops/age`, `.config/age` |
@@ -247,11 +411,10 @@ Consequences of the built-in list, in every shipped profile:
 - Docker is blocked. Access to its API usually allows mounting any host directory.
 - Agents with sockets in a protected directory are blocked, such as gpg-agent, the
   1Password SSH agent, and ssh-agent sockets under `~/.ssh`.
-- An allow rule cannot restore them. Set `protect_credentials = false` and list
-  your own denies instead.
-- **Linux:** the system-wide `/run/docker.sock` is not on the list. `default` and
-  `isolated` block it through `service_ipc = false`; `permissive` does not. Add
-  `deny = ["/run/docker.sock"]` there.
+- An ordinary allow rule cannot restore them. Use
+  [`filesystem.override`](#example-reopen-docker) for the one socket you need.
+- `protect_credentials = false` also restores them, but drops the whole list. Prefer
+  an override.
 
 With `service_ipc = true` on macOS, sockets outside denied paths are reachable even
 in directories that a closed profile does not grant.
@@ -406,6 +569,7 @@ omitted. Service IPC and keychain access default true; temp selection defaults a
 | --- | --- |
 | Scalars | Explicit child value overrides; omission preserves parent. |
 | Lists | Append parent then child; deduplicate exact strings. Empty lists do not clear parents. |
+| Path rules | Lists append as above, but each rule remembers its profile. Order decides [overrides](#rule-precedence). |
 | `environment.set` | Child replaces the same case-sensitive assignment key. |
 
 Validate every source before merging; apply schema defaults after merging.

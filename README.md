@@ -47,8 +47,8 @@ Now you can run your agent or command inside lilbox.
 
 
 ```sh
-lilbox pi                     # launch pi with the profile in .libbox/profile.toml
-lilbox -p pi pi               # launch pi with the profile in ~/.config/lilbox/pi.toml
+lilbox pi                     # launch pi with the profile in .lilbox/profile.toml
+lilbox -p pi pi               # launch pi with the bundled pi profile
 lilbox [-p <profile>] shell   # launch a shell with the given profile
 ```
 
@@ -103,13 +103,14 @@ profiles are still installed by the installer.
 The global profile directory is selected by `--config-dir DIR`, then
 `$XDG_CONFIG_HOME/lilbox`, then `~/.config/lilbox`.
 
-Each global profile is a `NAME.toml` file. `default`, `isolated`, and `permissive`
-have embedded fallbacks.
+Each global profile is a `NAME.toml` file. `default`, `isolated`, `permissive`, and
+`pi` have embedded fallbacks.
 
 | Starter | Filesystem | Network |
 | --- | --- | --- |
 | `default` | Closed; workspace, coding tools, agent state, and selected caches. | Allowed |
 | `isolated` | Closed; system tools, workspace, and scratch storage. | Denied |
+| `pi` | Closed; workspace and [pi](https://pi.dev) session state. Pi's own code is read-only. See [first use](docs/profiles.md#the-pi-profile). | Allowed |
 | [`permissive`](profiles/permissive.toml) | Broad host access with credential-path exclusions. | Allowed |
 
 Sources: [macOS profiles](profiles/macos/default.toml),
@@ -139,10 +140,26 @@ drop = ["MY_COMPANY_*_TOKEN"]
   the launch directory. No globs or `..` components.
 - Environment globs support `*` anywhere and `?` for one character, ignoring case.
 - Filesystem denies and environment drops win over grants and keeps.
+- To make an exception to a deny, use [`filesystem.override`](#override-a-deny).
 - Inheritance appends lists and overrides explicit scalar values. Changing `mode`
   alone does not reset inherited network or environment settings.
 
 See the [example gallery](examples/README.md) and [profile reference](docs/profiles.md) for complete configurations and merge rules.
+
+### Override a deny
+
+lilbox denies credential paths and Docker sockets in every profile. Reopen only what
+you need:
+
+```toml
+[filesystem.override]
+allow_read = ["~/.ssh/known_hosts"]
+allow_sockets = ["~/.docker/run/docker.sock"]  # usually means host file access
+```
+
+Tightening is free; loosening needs `override`. See
+[rule precedence](docs/profiles.md#rule-precedence) and the
+[Docker example](examples/docker.toml).
 
 ### Temporary files
 
@@ -160,6 +177,7 @@ lilbox profile show --all --origins # expand every list
 lilbox -p pi profile cani read-path ~/.ssh/id_ed25519
 lilbox profile cani write-path ./output.txt
 lilbox profile cani execute-path /usr/bin/python3
+lilbox profile cani connect-socket ~/.docker/run/docker.sock
 lilbox profile cani read-env ANTHROPIC_API_KEY
 lilbox profile cani network
 lilbox --color always policy       # auto (default), always, or never

@@ -2,15 +2,28 @@
 
 ## Unreleased
 
+- Add `[filesystem.override]` with `allow_read`, `allow_write`, and `allow_sockets`
+  to make exceptions to denies. An override must be at least as specific as the deny
+  and come from the same or a later profile. Ordinary allows still never beat a deny,
+  so existing profiles keep their meaning.
+- lilbox's own configuration can never be overridden, and a symlink cannot carry an
+  override to another path. Overrides that cannot work are errors.
+- Add a bundled `pi` profile for the [pi coding agent](https://pi.dev): `lilbox -p pi pi`.
+  An existing `pi.toml` in your configuration directory still wins. The installer now
+  treats that name as shipped: it asks before replacing it, but
+  `--overwrite-profiles` replaces it without asking.
+- Explain overrides: `profile cani connect-socket PATH`, override findings in `check`,
+  and override lists in `profile show`. `doctor` now also checks name resolution.
+- Add a [Docker example](examples/docker.toml).
 - Fix DNS on macOS for online profiles with `runtime.service_ipc = false` and for
   online closed profiles, including `default`. curl can now also read the system
   CA bundle through `/etc`.
 - **Security:** filesystem denies on macOS now also block connections to Unix
   sockets below the denied path. Previously, `permissive` could reach gpg-agent.
 - **Changed:** credential protection now blocks Docker engine sockets (Docker
-  Desktop, OrbStack, Colima, Rancher Desktop). It also blocks agent sockets in
-  protected directories, such as the 1Password SSH agent. To use them, set
-  `filesystem.protect_credentials = false` and supply your own deny list.
+  Desktop, OrbStack, Colima, Rancher Desktop, and `/run/docker.sock`). It also blocks
+  agent sockets in protected directories, such as the 1Password SSH agent. To use one,
+  name it in `filesystem.override.allow_sockets`.
 - Stop warning about injection variables for unrelated keep patterns such as
   `*_API_KEY`, which also made `check --strict` fail.
 
