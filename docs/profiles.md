@@ -224,6 +224,7 @@ The complete inventory is [CREDENTIAL_PATHS](../src/policy.rs). It covers:
 | Password stores | 1Password, desktop keyrings, KWallet, `~/.password-store`, `~/Private` |
 | Developer credentials | `.netrc`, `.npmrc`, `.pypirc`, `.git-credentials`, Vault/Terraform credentials |
 | Rust/JVM | `.cargo/credentials`, `.cargo/credentials.toml`, `.gradle/gradle.properties`, `.m2/settings.xml` |
+| Docker engine sockets | `~/.docker/run`, `~/.docker/sandboxes`, `~/.docker/mutagen`, Docker Desktop's container data, `~/.orbstack/run`, `~/.colima`, `~/.rd/docker.sock` |
 | Containers/sync | `.docker/config.json`, `.config/containers/auth.json`, `.config/rclone/rclone.conf` |
 | Python | Poetry auth and pip configuration in Linux/macOS conventional locations |
 | Encryption | `.config/sops/age`, `.config/age` |
@@ -233,6 +234,27 @@ The complete inventory is [CREDENTIAL_PATHS](../src/policy.rs). It covers:
 These are fixed locations, not a recursive secret scan. Nested `.env` files,
 custom XDG/tool locations, environment-selected credential files, and copied
 secrets can remain accessible. Add explicit denies for project-specific locations.
+
+#### Unix sockets and Docker
+
+A deny also covers Unix sockets below that path, including through symlinks:
+
+- macOS: connecting is refused, even with `runtime.service_ipc = true`.
+- Linux: an existing denied path is masked, so its sockets are not visible.
+
+Consequences of the built-in list, in every shipped profile:
+
+- Docker is blocked. Access to its API usually allows mounting any host directory.
+- Agents with sockets in a protected directory are blocked, such as gpg-agent, the
+  1Password SSH agent, and ssh-agent sockets under `~/.ssh`.
+- An allow rule cannot restore them. Set `protect_credentials = false` and list
+  your own denies instead.
+- **Linux:** the system-wide `/run/docker.sock` is not on the list. `default` and
+  `isolated` block it through `service_ipc = false`; `permissive` does not. Add
+  `deny = ["/run/docker.sock"]` there.
+
+With `service_ipc = true` on macOS, sockets outside denied paths are reachable even
+in directories that a closed profile does not grant.
 
 Configuration protection is independent of `protect_credentials`: the global
 config directory, loaded sources/targets, and `${CWD}/.lilbox/profile.toml` remain
@@ -287,7 +309,7 @@ access to custom bundles. TLS verification is never disabled.
 | Platform | Restrictions |
 | --- | --- |
 | Linux | Blocks new Unix/VM service sockets through seccomp. |
-| macOS | Blocks named Unix bind/connect/inbound operations; restricts Mach lookups to directory lookup and, online, DNS/public-trust services. |
+| macOS | Blocks named Unix bind/connect/inbound operations, except the system DNS resolver socket when online; restricts Mach lookups to directory lookup and, online, DNS/public-trust services. |
 
 Both remove common D-Bus, SSH/GPG-agent, Docker, and container service environment
 pointers, even if kept or assigned. This is not a general IPC or localhost-network

@@ -282,6 +282,8 @@ On macOS:
 - Denies include `file*` plus the explicit read, metadata, write, write-data,
   unlink, executable-map, and ioctl operations used by grants. This is intentional:
   a broad `file*` deny alone can lose to a more specific operation grant.
+- Each deny also emits `network-outbound` for Unix sockets below the path. Seatbelt
+  checks connecting to a named socket as a network operation, not a file operation.
 - Ancestors of denied paths also deny `file-write-unlink`, preventing a parent
   rename/removal from exposing a denied descendant under a new name.
 
@@ -326,11 +328,16 @@ rustls-native-certs to fail and led to `UnknownIssuer` errors. Consequently:
 - Online closed profiles explicitly grant DNS, trustd, and securityd-related Mach
   lookups. Filesystem and runtime grants still determine which applications and
   additional CA bundles work.
+- Online profiles allow the one resolver socket, `/private/var/run/mDNSResponder`,
+  even with `runtime.service_ipc=false`. The Mach lookup alone does not resolve names.
+- Online closed profiles allow metadata reads on the `/var` and `/etc` symlinks. The
+  resolver uses the first; curl reads `/etc/ssl/cert.pem` through the second.
 - Offline profiles with credential protection explicitly deny common credential
   service lookups. Closed mode also denies ungranted services by default.
 
 `runtime.service_ipc=false` independently denies named Unix socket operations and
-Mach lookups outside the directory/DNS/public-trust exceptions. Anonymous child IPC
+Mach lookups outside the directory/DNS/public-trust exceptions, apart from the
+resolver socket above. Anonymous child IPC
 is not a service endpoint. `runtime.keychain=false` also denies security services,
 including when online; this explicit choice can break native TLS discovery.
 

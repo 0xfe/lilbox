@@ -29,6 +29,17 @@ pub const CREDENTIAL_PATHS: &[&str] = &[
     "~/.mozilla",
     "~/.password-store",
     "~/.docker/config.json",
+    // Docker engine sockets: API access usually allows mounting any host path.
+    // Never list /var/run/docker.sock itself. It is a symlink that dangles while
+    // Docker is stopped, and a dangling policy path refuses to launch. Connecting
+    // through it is still denied, because the kernel checks the resolved target.
+    "~/.docker/run",
+    "~/.docker/sandboxes",
+    "~/.docker/mutagen",
+    "~/Library/Containers/com.docker.docker",
+    "~/.orbstack/run",
+    "~/.colima",
+    "~/.rd/docker.sock",
     "~/.netrc",
     "~/.npmrc",
     "~/.pypirc",

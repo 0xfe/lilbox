@@ -133,7 +133,9 @@ Prefer keeping a required credential by name over writing its value into TOML.
 The shipped online default keeps ordinary proxy/CA settings. Inherited proxy URLs
 with userinfo require `environment.keep_proxy_credentials=true`, even if kept.
 `runtime.service_ipc=false` suppresses common Unix/desktop service access separately
-from TCP/UDP. macOS `runtime.keychain=false` blocks security services but can break
+from TCP/UDP. Filesystem denies also block Unix sockets below the path; the built-in
+credential list covers Docker engine sockets, so Docker is unavailable by default.
+macOS `runtime.keychain=false` blocks security services but can break
 native public-trust discovery; Linux rejects that macOS-only restriction.
 Online defaults retain native trust services. Never disable
 TLS verification. Direct keychain-file denial does not block all service access.

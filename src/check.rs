@@ -446,10 +446,7 @@ fn check_environment(report: &mut Report, name: &str, profile: &config::Profile)
                 report.add(Severity::Warning, name, format!("environment.keep {keep:?} overlaps drop {drop:?}; drop wins for matching variables"));
             }
         }
-        if environment::INJECTION_PATTERNS
-            .iter()
-            .any(|pattern| patterns_overlap(keep, pattern))
-        {
+        if environment::keeps_injection(keep) {
             report.add(
                 Severity::Warning,
                 name,

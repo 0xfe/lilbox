@@ -334,6 +334,88 @@ fn unix_socket_connections_are_blocked_by_network_deny() {
     assert!(!f.run("isolated", &args).status.success());
 }
 
+/// Online profiles must resolve names without exposing other service sockets.
+/// mDNSResponder answers *.localhost itself, so this needs no Internet access and
+/// cannot be satisfied by /etc/hosts.
+#[test]
+#[ignore = "requires a host that permits sandbox-exec; run just test-sandbox"]
+fn online_profiles_resolve_names_through_the_system_resolver() {
+    let f = Fixture::new();
+    f.profile(
+        "open_no_ipc",
+        "version=1\nnetwork='allow'\n[runtime]\nservice_ipc=false",
+    );
+    f.profile(
+        "closed_ipc",
+        "version=1\nextends='default'\n[runtime]\nservice_ipc=true",
+    );
+    let args = [
+        "/usr/bin/perl",
+        "-MSocket",
+        "-e",
+        "my ($e) = Socket::getaddrinfo('lilbox-probe.localhost', '80'); die \"$e\\n\" if $e",
+    ];
+    for profile in ["default", "open_no_ipc", "closed_ipc", "permissive"] {
+        succeeds(&f.run(profile, &args));
+    }
+    assert!(!f.run("isolated", &args).status.success());
+}
+
+/// curl reads its public CA bundle through the /etc symlink. Check the read itself
+/// rather than an HTTPS request, so the suite stays offline.
+#[test]
+#[ignore = "requires a host that permits sandbox-exec; run just test-sandbox"]
+fn default_profile_reads_the_public_ca_bundle_through_etc() {
+    let f = Fixture::new();
+    succeeds(&f.run(
+        "default",
+        &["/usr/bin/head", "-c", "1", "/etc/ssl/cert.pem"],
+    ));
+}
+
+/// A filesystem deny must also stop connections to sockets below that path.
+#[test]
+#[ignore = "requires a host that permits sandbox-exec; run just test-sandbox"]
+fn filesystem_denies_cover_unix_sockets_and_symlinks() {
+    use std::os::unix::net::UnixListener;
+    let f = Fixture::new();
+    let (secret, open) = (f.home.join(".ssh/s"), f.work.join("s"));
+    // The built-in inventory must cover Docker's socket directory as well.
+    let docker = f.home.join(".docker/run/docker.sock");
+    fs::create_dir_all(docker.parent().unwrap()).unwrap();
+    let _docker = UnixListener::bind(&docker).unwrap();
+    let _secret = UnixListener::bind(&secret).unwrap();
+    let _open = UnixListener::bind(&open).unwrap();
+    let link = f.work.join("link");
+    symlink(&secret, &link).unwrap();
+    // Mirrors /var/run/docker.sock, which points into the denied directory.
+    let docker_link = f.work.join("docker.sock");
+    symlink(&docker, &docker_link).unwrap();
+    f.profile(
+        "closed_ipc",
+        "version=1\nextends='default'\n[runtime]\nservice_ipc=true",
+    );
+    let connect = |profile, path: &PathBuf| {
+        f.run(
+            profile,
+            &[
+                "/usr/bin/perl",
+                "-MSocket",
+                "-e",
+                "socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die; connect($s, sockaddr_un($ARGV[0])) or die \"$!\\n\"",
+                path.to_str().unwrap(),
+            ],
+        )
+    };
+    for profile in ["permissive", "closed_ipc"] {
+        succeeds(&connect(profile, &open));
+        denied(&connect(profile, &secret));
+        denied(&connect(profile, &link));
+        denied(&connect(profile, &docker));
+        denied(&connect(profile, &docker_link));
+    }
+}
+
 /// Pass agent flags and raw OS argument bytes through the wrapper unchanged.
 #[test]
 #[ignore = "requires a host that permits sandbox-exec; run just test-sandbox"]

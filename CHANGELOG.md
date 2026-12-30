@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Fix DNS on macOS for online profiles with `runtime.service_ipc = false` and for
+  online closed profiles, including `default`. curl can now also read the system
+  CA bundle through `/etc`.
+- **Security:** filesystem denies on macOS now also block connections to Unix
+  sockets below the denied path. Previously, `permissive` could reach gpg-agent.
+- **Changed:** credential protection now blocks Docker engine sockets (Docker
+  Desktop, OrbStack, Colima, Rancher Desktop). It also blocks agent sockets in
+  protected directories, such as the 1Password SSH agent. To use them, set
+  `filesystem.protect_credentials = false` and supply your own deny list.
+- Stop warning about injection variables for unrelated keep patterns such as
+  `*_API_KEY`, which also made `check --strict` fail.
+
 ## 0.4.4 — 2026-11-12
 
 - Remove repetitive footer explanations from permission queries and doctor output.

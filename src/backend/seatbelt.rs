@@ -68,6 +68,10 @@ impl Backend for Seatbelt {
             // Deny named Unix endpoints even in open mode. Anonymous socketpairs
             // remain usable for communication between the target's own children.
             output.push_str("(deny network-outbound (remote unix-socket))\n(deny network-bind network-inbound (local unix-socket))\n");
+            if policy.network == Network::Allow {
+                // libSystem resolves names through this one Unix socket.
+                output.push_str("(allow network-outbound (remote unix-socket (path-literal \"/private/var/run/mDNSResponder\")))\n");
+            }
             // Retain only directory lookup and online public-trust services.
             output.push_str("(deny mach-lookup (require-not (require-any (global-name \"com.apple.system.opendirectoryd.libinfo\")");
             if policy.network == Network::Allow {
@@ -85,6 +89,9 @@ impl Backend for Seatbelt {
             output.push_str(")))\n");
         }
         if policy.mode == Mode::Closed && policy.network == Network::Allow {
+            // Metadata on these two symlinks only: the resolver socket is reached
+            // through /var, and curl reads its CA bundle through /etc.
+            output.push_str("(allow file-read-metadata (literal \"/var\") (literal \"/etc\"))\n");
             // DNS and native TLS trust lookup need system services as well as
             // sockets. securityd/SecurityServer serve public roots too; blocking
             // them causes rustls-native-certs to return an empty trust store.
@@ -98,6 +105,13 @@ impl Backend for Seatbelt {
             writeln!(
                 output,
                 "(deny file* file-read* file-read-metadata file-write* file-write-data file-write-unlink file-map-executable file-ioctl (subpath {}))",
+                quote(path)?
+            )?;
+            // connect(2) to a named socket is a network operation, so the file
+            // rules above do not cover it.
+            writeln!(
+                output,
+                "(deny network-outbound (remote unix-socket (subpath {})))",
                 quote(path)?
             )?;
             // Otherwise an agent could rename an allowed ancestor and access a

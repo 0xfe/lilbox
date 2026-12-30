@@ -55,6 +55,32 @@ pub(crate) fn injection_variable(name: &str) -> bool {
         .any(|pattern| matches_pattern(name, pattern))
 }
 
+/// Well-known members of the wildcard injection families, for diagnostics only.
+const INJECTION_EXAMPLES: &[&str] = &[
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_FUNC_NAME",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+];
+
+/// Whether a keep rule plausibly targets an injection hook. Theoretical overlaps,
+/// such as `*_API_KEY` with `LD_*`, do not count. Filtering never uses this.
+pub(crate) fn keeps_injection(keep: &str) -> bool {
+    let keep = keep.to_ascii_uppercase();
+    // The rule names a hook or a whole hook family, e.g. `NODE_OPTIONS`, `LD_X*`.
+    injection_variable(&keep)
+        // Or its glob covers a real hook, e.g. `*`, `NODE_*`, `*_PRELOAD`.
+        || INJECTION_PATTERNS
+            .iter()
+            .chain(INJECTION_EXAMPLES)
+            .any(|name| matches_pattern(name, &keep))
+}
+
 /// Built-in sensitive-name defaults use the same glob language as profile rules.
 /// Explicit keep/set can opt into these; injection patterns remain unconditional.
 pub(crate) const SENSITIVE_PATTERNS: &[&str] = &[
@@ -362,6 +388,19 @@ mod tests {
             ("A*B", "A?B", true),
         ] {
             assert_eq!(patterns_overlap(a, b), expected, "{a}: {b}");
+        }
+        for (keep, expected) in [
+            ("*_API_KEY", false),
+            ("OPENAI_*", false),
+            ("LC_*", false),
+            ("*", true),
+            ("node_*", true),
+            ("NODE_OPTIONS", true),
+            ("L*", true),
+            ("LD_X*", true),
+            ("*_PRELOAD", true),
+        ] {
+            assert_eq!(keeps_injection(keep), expected, "{keep}");
         }
         let profile = crate::config::parse("version=1\n[environment]\nkeep=['*KEY','NODE_*']\ndrop=['*_API_KEY']\nset={MY_API_KEY='fake'}").unwrap();
         let env = build(

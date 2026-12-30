@@ -65,6 +65,9 @@ To allow a built-in denied path, set `filesystem.protect_credentials = false` an
 supply your own deny list. An allow grant cannot override a deny. Configuration
 protection remains active.
 
+Denies also cover Unix sockets below the path. The built-in list blocks Docker engine
+sockets, with a Linux exception. See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
+
 ## Networking and certificates
 
 ### Network policy
@@ -110,7 +113,9 @@ File denial does **not** block all service-mediated keychain access. Online
 programs may access keychain APIs subject to macOS authorization. The default
 disables common service IPC separately from networking. Linux blocks
 new Unix/VM service sockets; macOS blocks named Unix endpoints and restricts Mach
-lookups. Set `runtime.service_ipc=true` only when needed.
+lookups. The macOS DNS resolver socket stays reachable while online.
+Set `runtime.service_ipc=true` only when needed: on macOS it exposes every local
+socket that is not below a denied path, not only those in granted directories.
 
 `runtime.keychain=false` additionally blocks macOS security services and may break
 native TLS discovery. Linux rejects that setting as unsupported.
