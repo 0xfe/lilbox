@@ -1,7 +1,11 @@
 //! Scratch-directory validation and the final Unix process replacement.
 //! Close ambient descriptors and harden the process before entering the backend.
 
-use crate::{backend::Backend, environment::ChildEnvironment, policy::Policy};
+use crate::{
+    backend::{Backend, SandboxCommand},
+    environment::ChildEnvironment,
+    policy::Policy,
+};
 use anyhow::{Context, Result, bail};
 use std::{ffi::OsString, fs, path::Path};
 
@@ -77,16 +81,16 @@ pub fn prepare_temporary(_path: &Path) -> Result<()> {
     bail!("no sandbox backend for this platform")
 }
 
-/// Replace lilbox with the sandbox launcher; success never returns to Rust.
+/// Build the hardened sandbox command, shared by real launches and doctor's probe.
 /// Only standard I/O and descriptors explicitly owned by the backend survive exec.
+/// The caller must keep the returned files alive until the command has started.
 #[cfg(unix)]
-pub fn execute(
+pub(crate) fn confined(
     backend: &dyn Backend,
     policy: &Policy,
     argv: &[OsString],
     environment: ChildEnvironment,
-    loaded: &crate::config::LoadedProfile,
-) -> Result<()> {
+) -> Result<SandboxCommand> {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     if argv.is_empty() || argv[0].is_empty() {
@@ -98,7 +102,7 @@ pub fn execute(
     let preserved: Vec<i32> = prepared.files.iter().map(AsRawFd::as_raw_fd).collect();
     command.args(argv).env_clear().envs(environment);
     // Enumerate before pre_exec: no allocation, locks, or directory I/O in that
-    // callback. lilbox is single-threaded and opens no files after this point.
+    // callback. lilbox is single-threaded and opens no inheritable file after this.
     let descriptors: Vec<i32> = fs::read_dir("/dev/fd")
         .context("cannot enumerate inherited file descriptors")?
         .map(|entry| -> Result<Option<i32>> {
@@ -112,6 +116,9 @@ pub fn execute(
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
+        // Skip the enumeration's own descriptor, which is closed by now. A spawning
+        // caller could reuse its number for the pipe that reports a failed exec.
+        .filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } != -1)
         .collect();
     // SAFETY: the callback only invokes libc operations and reads preallocated
     // vectors. It must remain free of allocation, locks, and Rust buffered I/O.
@@ -138,9 +145,34 @@ pub fn execute(
             Ok(())
         });
     }
+    Ok(prepared)
+}
+
+/// Replace lilbox with the sandbox launcher; success never returns to Rust.
+#[cfg(unix)]
+pub fn execute(
+    backend: &dyn Backend,
+    policy: &Policy,
+    argv: &[OsString],
+    environment: ChildEnvironment,
+    loaded: &crate::config::LoadedProfile,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let mut prepared = confined(backend, policy, argv, environment)?;
     loaded.revalidate()?;
-    Err(command.exec())
+    Err(prepared.command.exec())
         .with_context(|| format!("failed to launch {} in sandbox", argv[0].to_string_lossy()))
+}
+
+/// Refuse to prepare a probe on platforms without a supported execution backend.
+#[cfg(not(unix))]
+pub(crate) fn confined(
+    _backend: &dyn Backend,
+    _policy: &Policy,
+    _argv: &[OsString],
+    _environment: ChildEnvironment,
+) -> Result<SandboxCommand> {
+    bail!("no sandbox backend for this platform")
 }
 
 /// Fail closed instead of falling back to ordinary process execution.
