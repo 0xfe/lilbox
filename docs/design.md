@@ -35,6 +35,8 @@ the working directory is a grant root, not a detected Git repository root.
 | [src/main.rs](../src/main.rs) | Clap CLI, embedded version, profile selection, launch context, command selection, startup display, error reporting. |
 | [src/config.rs](../src/config.rs) | Strict TOML schema, recursive inheritance/merge, dependency tracking. |
 | [src/policy.rs](../src/policy.rs) | Portable policy, credential paths, expansion and filesystem alias resolution. |
+| [src/policy.rs](../src/policy.rs) | Path expansion and symlink resolution, built-in credential list, and collection of rules from each profile layer. |
+| [src/rules.rs](../src/rules.rs) | Rule precedence, override validation, and compilation to parent-first regions. |
 | [src/check.rs](../src/check.rs) | Read-only discovery, configuration diagnostics, precedence analysis, report output. |
 | [src/profiles.rs](../src/profiles.rs) | Global profile inventory, spelling suggestions, and atomic project scaffold creation. |
 | [src/doctor.rs](../src/doctor.rs) | Bounded real startup probe, configuration trust, and executable diagnostics with remedies. |
@@ -50,7 +52,8 @@ the working directory is a grant root, not a detected Git repository root.
 | [src/trust.rs](../src/trust.rs) | Descriptor-backed profile identity, owner/mode checks, and pre-exec revalidation. |
 | [src/temporary.rs](../src/temporary.rs) | Read-only scratch selection and per-launch allocation. |
 | [src/launch.rs](../src/launch.rs) | Scratch directory validation, process hardening, Unix process replacement. |
-| [profiles/](../profiles/) | Embedded permissive/default/isolated profiles; the agent guide is bundled from docs/. |
+| [profiles/](../profiles/) | Embedded permissive/default/isolated/pi profiles; the agent guide is bundled from docs/. |
+| [tests/support/precedence.rs](../tests/support/precedence.rs) | Real-sandbox precedence tests shared by both backends, with an independent statement of the rule. |
 
 The library exposes these modules; the binary coordinates them. `anyhow` carries
 contextual errors, Clap parses arguments, Serde/TOML parse configuration, `tempfile`
@@ -70,6 +73,8 @@ is tracked because lilbox is an application.
   uses ordinary launch hardening and backend descriptor ownership. File-backed
   stderr avoids pipe deadlock; timeout kills/reaps the child; temporary files are
   removed when the probe finishes. Configuration/executable checks are independent.
+  A name-resolution check runs in the selected online profile on macOS; Linux checks
+  that `/etc/resolv.conf` is readable.
 - Environment queries use the launch filter with a sentinel, report matching rules
   and provenance, and suggest exact-name changes. No environment values are logged.
 
@@ -142,8 +147,8 @@ The schema requires `version = 1`. Unknown fields in every configuration table,
 unknown enum values, and unsupported versions are errors. Profile names contain
 1–64 ASCII letters, digits, underscores, or hyphens; path traversal is rejected.
 
-`default`, `isolated`, and `permissive` have embedded fallbacks only when genuinely
-absent. Default extends isolated. The binary embeds native files from
+`default`, `isolated`, `permissive`, and `pi` have embedded fallbacks only when
+genuinely absent. Default and pi extend isolated. The binary embeds native files from
 `profiles/macos/` or `profiles/linux/`; permissive is shared. Invalid files,
 dangling symlinks, unsafe permissions, and unreadable sources fail.
 
@@ -153,8 +158,9 @@ choices and inactive versioned alternatives. Custom named profiles are not part
 of its write set. Updating only the executable changes embedded fallbacks and
 shared enforcement rules; it does not replace active TOML files.
 
-`Mode`, `Network`, and resolved read/write/deny path sets form the portable policy.
-`BTreeSet` deduplicates paths and gives deterministic ordering. The environment
+`Mode`, `Network`, and an ordered list of path rules form the portable policy. Each
+rule keeps its written path, resolved path, and profile layer. See
+[rule precedence](#rule-precedence-and-regions). The environment
 is constructed separately as a `BTreeMap<OsString, OsString>`.
 
 ### Resolution and merge
@@ -218,7 +224,7 @@ excluded explicitly; entry/depth limits and I/O errors mark an incomplete scan.
 
 
 `check::analyze` discovers global `*.toml` files in sorted order and includes all
-three embedded starters plus CWD/.lilbox/profile.toml, or accepts explicit `-p`. Each selected profile is resolved
+four embedded starters plus CWD/.lilbox/profile.toml, or accepts explicit `-p`. Each selected profile is resolved
 independently; an invalid profile does not prevent checking the others. Invalid
 filenames, unreadable files, missing dependencies, schema errors, and cycles become
 errors. An unresolvable dependency prevents effective-policy checks for that chain.
@@ -229,7 +235,7 @@ the source path and line. A directory-enumeration failure aborts discovery.
 The analyzer compares resolved path aliases with explicit/built-in/configuration
 denies. Grants fully shadowed by a deny produce warnings; broader grants with denied
 children produce informational exclusions, because those are common intentional
-policies. Environment pattern intersections are compared case-insensitively with
+policies. Overrides that have no effect are reported too. Environment pattern intersections are compared case-insensitively with
 the same whole-name `*`/`?` glob semantics used at launch. A bounded product-state
 search detects pattern intersection, including suffix/prefix overlap. It reports ineffective
 keeps, dropped assignments, reserved launch variables, suspicious closed-runtime
@@ -272,8 +278,51 @@ selected profile and every ancestor profile's resolved target. Protecting an
 individually symlinked
 profile prevents modifying its target outside the protected config directory.
 
+### Rule precedence and regions
+
+[src/rules.rs](../src/rules.rs) decides every path conflict, for enforcement and for
+`cani`. Neither backend has its own precedence logic.
+
+**The rule:** an override beats a deny only if it is at least as specific and comes
+from the same or a later layer. Every other deny beats every grant. See the
+[examples](profiles.md#rule-precedence).
+
+| Layer | Source |
+| --- | --- |
+| 0 | Built-in credential rules, scratch storage, and configuration protection. |
+| 1 | Root profile of the `extends` chain. |
+| 2 and up | Each child, up to the selected profile. |
+
+- Path lists are therefore resolved per profile, not from the merged list.
+- `network` and `service_ipc` also remember the last layer that set them. A later
+  restriction closes a socket that an earlier layer opened.
+- Configuration rules are **locked**: no override beats them.
+- An exact tie in one layer is an error, so list order never matters.
+
+**Symlink safeguard.** An override must be inside the denied path twice:
+
+| Spelling | Must be inside |
+| --- | --- |
+| As written, before following symlinks. | The deny as written. |
+| Resolved. | The resolved deny. |
+
+- Checking only the resolved path would let a sandboxed program swap a reopened
+  directory for a link to `~/.ssh`. The next launch would then reopen `~/.ssh`.
+- An override that a link moves out of its denied path is inert. It grants nothing.
+
+**Regions.** `Policy::regions` compiles the rules for enforcement:
+
+1. Collect every rule path, in both spellings, and sort parents first.
+2. Compute the effective read, write, and socket access at each path.
+3. The backend applies the regions in order. Each one replaces its parent's access.
+
+No rule starts between two regions, so the result is exact for every path.
+
+### Native filesystem rules
+
 On macOS:
 
+- Regions become rules in parent-first order, because the last matching rule wins.
 - Read grants emit `file-read*` and `file-map-executable` for each subtree.
 - Write grants also emit `file-write*`; write access therefore includes reading
   and executable mapping.
@@ -284,15 +333,19 @@ On macOS:
   a broad `file*` deny alone can lose to a more specific operation grant.
 - Each deny also emits `network-outbound` for Unix sockets below the path. Seatbelt
   checks connecting to a named socket as a network operation, not a file operation.
+- A socket override therefore grants `network-outbound` and path metadata, but no
+  file reads.
 - Ancestors of denied paths also deny `file-write-unlink`, preventing a parent
   rename/removal from exposing a denied descendant under a new name.
 
 Paths are rendered with Seatbelt string escaping for quotes and backslashes.
-Control characters are rejected. Explicit denies win over lilbox's grants;
-adding an allow entry is not a way to override credential protection.
+Control characters are rejected. Denies win over ordinary grants; only a qualifying
+override makes an exception.
 
 Resolution is a launch-time snapshot. It does not eliminate pre-existing hard-link
-aliases or races caused by an unsandboxed process changing the filesystem.
+aliases or races caused by an unsandboxed process changing the filesystem. Ordinary
+grants also follow links that a sandboxed program left for the next launch. See
+[symlinks in granted directories](security.md#symlinks-in-granted-directories).
 
 ## Seatbelt backend and runtime
 
@@ -366,8 +419,17 @@ from host bind grants; the synthetic mount participates in parent-first ordering
 Child grants remain visible, and no host scratch directory is created. This avoids
 exposing a host directory merely because it shares the private mount pathname.
 
-Existing denies are applied last as inaccessible read-only empty directories or
-files. Nested denies are collapsed. Missing denies are ignored at startup and do
+Regions are applied parent-first, in one order with the grants:
+
+- An existing denied path becomes an inaccessible, read-only empty directory or file.
+- A path reopened by an override is mounted again on top of that mask.
+- A deny inside a reopened path is masked again.
+- An override whose target is absent at startup stays denied.
+- Visibility is the only control per path, so a socket override also makes the path
+  readable. Seccomp cannot open one socket: an effective `allow_sockets` with
+  `service_ipc=false` is refused at launch.
+
+Missing denies are ignored at startup and do
 not pin or restrict their parents. The effective Policy records ignored paths for
 the startup/check/show notice; files created later during the run may be accessible
 under other grants. The mount planner also omits any exclusions absent when mounts

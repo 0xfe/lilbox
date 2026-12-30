@@ -1,0 +1,54 @@
+# Pi coding agent (https://pi.dev). Usage: lilbox -p pi pi
+# First create pi's sandbox state directory: mkdir -p -m 700 ~/.pi/lilbox
+# Writes: the working directory, scratch, and that state directory only.
+version = 1
+extends = "isolated"
+# Model APIs. lilbox has no per-host rules, so this is all outbound network.
+network = "allow"
+
+[filesystem]
+allow_read = [
+  # Pi itself, but not ~/.pi/agent's settings, saved logins, or sessions.
+  "~/.local/bin", "~/.pi/agent/bin", "~/.pi/agent/install", "~/.agents/skills",
+  # Node from pi's installer, version managers, and npm prefixes.
+  "~/.local/share/pi-node", "~/.nvm", "~/.volta", "~/.npm-global", "/opt",
+  # Add language toolchains and caches in a child profile.
+  "~/.gitconfig", "~/.config/git",
+]
+# Pi creates lock files beside its settings, which a read-only mount prevents, so
+# sandboxed pi gets its own directory. Use /login and change settings inside the
+# sandbox; run `pi update` outside. Never point unsandboxed pi at this directory:
+# a sandboxed program can put extensions there that would then run unconfined.
+allow_write = ["~/.pi/lilbox"]
+
+[environment]
+keep = [
+  # Tool search, terminal detection, and pi's own network switches.
+  "PATH", "TERM_PROGRAM", "PI_OFFLINE", "PI_SKIP_VERSION_CHECK",
+  # Ordinary proxy and public CA settings, as in default.
+  "HTTP*_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY", "SSL_CERT_*", "CURL_CA_BUNDLE",
+  "REQUESTS_CA_BUNDLE", "AWS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS",
+  # Keys of pi's model providers, passed only if exported. Commands that pi runs
+  # can read them too; remove the providers you do not use.
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN",
+  "OPENAI_API_KEY", "GEMINI_API_KEY", "GOOGLE_CLOUD_API_KEY", "COPILOT_GITHUB_TOKEN",
+  "AZURE_OPENAI_API_KEY", "AZURE_OPENAI_BASE_URL", "AZURE_OPENAI_RESOURCE_NAME",
+  "AZURE_OPENAI_API_VERSION", "AZURE_OPENAI_DEPLOYMENT_NAME_MAP",
+  "AI_GATEWAY_API_KEY", "ANT_LING_API_KEY", "BASETEN_API_KEY", "CEREBRAS_API_KEY",
+  "DEEPSEEK_API_KEY", "FIREWORKS_API_KEY", "GROQ_API_KEY", "HF_TOKEN", "KIMI_API_KEY",
+  "META_API_KEY", "MINIMAX_API_KEY", "MINIMAX_CN_API_KEY", "MISTRAL_API_KEY",
+  "MOONSHOT_API_KEY", "NVIDIA_API_KEY", "OPENCODE_API_KEY", "OPENROUTER_API_KEY",
+  "QWEN_TOKEN_PLAN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_TEAM_CN_API_KEY",
+  "QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY",
+  "RADIUS_API_KEY", "TOGETHER_API_KEY", "TYPESAFE_API_KEY", "XAI_API_KEY",
+  "XIAOMI_API_KEY", "XIAOMI_TOKEN_PLAN_CN_API_KEY", "XIAOMI_TOKEN_PLAN_AMS_API_KEY",
+  "XIAOMI_TOKEN_PLAN_SGP_API_KEY", "ZAI_API_KEY", "ZAI_CODING_CN_API_KEY",
+]
+# Not kept: AWS, Cloudflare, and Google service-account credentials, which usually
+# control a whole cloud account. Add them by name in a child profile if you need them.
+# "*_API_KEY" is shorter, but also passes every unrelated key that you export.
+
+[environment.set]
+# Pi expands "~" itself.
+PI_CODING_AGENT_DIR = "~/.pi/lilbox"

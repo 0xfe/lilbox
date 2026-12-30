@@ -30,6 +30,7 @@ lilbox -p default profile show --all --origins
 lilbox -p default policy
 lilbox -p default profile cani read-path ~/.ssh/id_ed25519
 lilbox -p default profile cani write-path ./output.txt
+lilbox -p default profile cani connect-socket ~/.docker/run/docker.sock
 lilbox -p default profile cani read-env ANTHROPIC_API_KEY
 lilbox -p default profile cani network
 ```
@@ -46,7 +47,7 @@ values and list entries by source profile. Environment assignment values stay hi
 
 `cani` is read-only static analysis, not an actual access probe. Exit status is
 0 for allowed, 1 for denied/indeterminate/error. Supported questions are read-path,
-write-path, execute-path, read-env, and network. Environment queries take a name,
+write-path, execute-path, connect-socket, read-env, and network. Environment queries take a name,
 not a secret value. Write queries cover content writes/ordinary creation, not
 renames, atomic replacement, ACLs, or filesystem metadata operations. Runtime
 special paths may return indeterminate. Execution still needs accessible libraries.
@@ -56,7 +57,8 @@ special paths may return indeterminate. Execution still needs accessible librari
 `default.toml` extends `isolated`: closed filesystem, online networking, explicit
 coding-tool/cache/agent-state grants, and a small environment keep list.
 `permissive.toml` is the explicit open option. `isolated.toml` is closed/offline.
-All three have embedded fallbacks; the installer copies the native OS
+`pi.toml` runs the pi coding agent; extend it rather than copying it.
+All four have embedded fallbacks; the installer copies the native OS
 configurations from the release archive.
 Existing installed files retain their behavior until explicitly replaced.
 
@@ -113,8 +115,8 @@ inherited networking or environment inheritance. Names contain ASCII letters,
 digits, underscores, and hyphens; inheritance is one parent, at most 64 profiles.
 
 Paths support absolute paths, `~/`, `${HOME}`, `${CWD}`, and paths relative to the
-launch working directory. No globbing or `..`. Denies win over grants, including
-symlink aliases. Configuration and existing inherited sources are protected.
+launch working directory. No globbing or `..`. Denies win over ordinary grants,
+including symlink aliases; only [an override](#override-a-deny) makes an exception. Configuration and existing inherited sources are protected.
 Write grants include read/execute-map access. `runtime.basic` enables ordinary
 execution in closed mode. `runtime.temporary_directory=true` enables scratch and
 sets TMPDIR/TMP/TEMP. `runtime.temp_dir` accepts `auto` (project scratch when
@@ -135,17 +137,51 @@ with userinfo require `environment.keep_proxy_credentials=true`, even if kept.
 `runtime.service_ipc=false` suppresses common Unix/desktop service access separately
 from TCP/UDP. Filesystem denies also block Unix sockets below the path; the built-in
 credential list covers Docker engine sockets, so Docker is unavailable by default.
+Use an override for the one socket that is needed, not `service_ipc=true` alone.
 macOS `runtime.keychain=false` blocks security services but can break
 native public-trust discovery; Linux rejects that macOS-only restriction.
 Online defaults retain native trust services. Never disable
 TLS verification. Direct keychain-file denial does not block all service access.
+
+### Override a deny
+
+**Tightening is free; loosening needs `override`.** Use this table for an exception to
+a built-in or inherited deny:
+
+```toml
+[filesystem.override]
+allow_read    = ["~/.ssh/known_hosts"]            # one file, not all of ~/.ssh
+allow_write   = []
+allow_sockets = ["~/.docker/run/docker.sock"]     # connect to one Unix socket
+```
+
+- An override wins only if its path is the denied path or inside it, and it is in the
+  same profile as the deny or in a child. Built-in rules count as the earliest profile.
+- A plain `allow_read` or `allow_write` never beats a deny. Do not add one and expect it to.
+- To close a path again, add an ordinary `deny` in a child.
+- Do not set `protect_credentials=false` for one exception; it drops the whole list.
+- lilbox's configuration directory and profile files cannot be overridden.
+- Write the path inside the denied directory itself, not through a symlink.
+- An error means that the override cannot work. Fix the path; do not broaden it.
+
+Ask the user before adding any override. **Docker access usually means access to all
+host files**, because a container can mount any path. Say so when you propose it.
+
+| Platform | `allow_sockets` |
+| --- | --- |
+| macOS | Works with `runtime.service_ipc=false`; keep it false. |
+| Linux | Needs `runtime.service_ipc=true`, also makes the path readable, and needs the socket to exist at startup. If its service recreates the socket, name the directory. |
+
+A later profile's `service_ipc=false` or `network="deny"` closes these sockets again.
+Confirm the result with `profile cani read-path`, `write-path`, or `connect-socket`.
 
 ## Linux missing paths
 
 Denied paths absent at startup are ignored for that run, with a console notice
 showing at most three paths and a remainder count. lilbox does not create host
 placeholders or make their parents read-only. Such names can be created/read later
-if otherwise granted. Run `profile check` again after filesystem changes; strict
+if otherwise granted. An override whose target is absent also has no effect in that
+run. Run `profile check` again after filesystem changes; strict
 checks treat ignored denies as warnings. Existing denies remain masked and their
 exposed ancestors protected against renaming. macOS retains future-path denies.
 
@@ -168,6 +204,7 @@ flag only with the user's authorization.
 ```sh
 lilbox codex
 lilbox -p work claude
+lilbox -p pi pi
 lilbox exec cargo test
 lilbox shell
 ```

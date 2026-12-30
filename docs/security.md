@@ -61,12 +61,43 @@ rules still win. See [environment precedence](profiles.md#environment-rules).
 - Keychain-based logins may fail in offline profiles or when direct keychain-file
   access is required.
 
-To allow a built-in denied path, set `filesystem.protect_credentials = false` and
-supply your own deny list. An allow grant cannot override a deny. Configuration
-protection remains active.
+### Reopen a denied path
+
+An ordinary allow never beats a deny. Name the exception in `[filesystem.override]`:
+
+```toml
+[filesystem.override]
+allow_read = ["~/.ssh/known_hosts"]
+```
+
+- Name the narrowest path. Everything else in the denied directory stays denied.
+- A later profile can always deny it again, without a keyword.
+- lilbox's configuration directory and profile files can never be overridden.
+- An override that cannot work is an error, not a silent no-op.
+- Prefer this to `filesystem.protect_credentials = false`, which drops the whole
+  built-in list.
+
+See [rule precedence](profiles.md#rule-precedence) for the exact rule.
+
+### Docker and other local sockets
 
 Denies also cover Unix sockets below the path. The built-in list blocks Docker engine
-sockets, with a Linux exception. See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
+sockets on both platforms, including in `permissive`.
+
+- **Reopening a Docker socket usually gives access to all your files.** A container
+  can mount any host path, including paths that lilbox denies.
+- An agent socket, such as an SSH agent's, lets a program use your keys without
+  reading them.
+
+See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
+
+### Run the pi coding agent
+
+The shipped `pi` profile keeps pi's own code, extensions, and settings read-only.
+On macOS, [replaced symlinks](#symlinks-in-granted-directories) can defeat this at the
+next launch.
+Commands that pi runs can still read its provider keys. On macOS they can also read
+its saved logins. See [the pi profile](profiles.md#the-pi-profile).
 
 ## Networking and certificates
 
@@ -134,10 +165,31 @@ and lilbox is not an independently audited security boundary.
 | Inherited stdin/stdout/stderr | They can expose data or an existing network capability. |
 | System shell startup files or explicit startup overrides | A shell can reload data from accessible files. |
 | A hostile parent environment | lilbox starts before it can scrub the child's environment. |
+| Symlinks at granted paths | An ordinary `allow_write` follows symlinks at launch. See [below](#symlinks-in-granted-directories). |
 | Cooperating unsandboxed filesystem changes | Source identity checks detect ordinary replacements; general path resolution still has TOCTOU limits. |
 | Unreviewed `.lilbox/profile.toml` | It is trusted policy and can widen permissions; review unfamiliar repository policies first. |
 | CPU, memory, task count, and disk exhaustion | No resource quotas beyond disabling core dumps. |
 | Project/system/explicit temporary directories | Persistent or shared by choice; use private storage for per-run separation. |
+
+### Symlinks in granted directories
+
+Grants are resolved once, at launch, and ordinary grants follow symlinks:
+
+1. A profile grants writing to `~/cache`.
+2. A sandboxed program replaces `~/cache` with a link to `~/Documents`.
+3. The **next** launch follows the link and grants writing to `~/Documents`.
+
+| Platform | What a program can replace |
+| --- | --- |
+| macOS | Any path in `allow_write`, including the granted directory itself. |
+| Linux | A granted path that was absent at startup, if its parent is writable. Existing grants are mount points and cannot be replaced. |
+
+- The current run gains nothing. Only later launches are affected.
+- Denied paths stay denied, because denies apply to the link's target.
+- Overrides do not follow links out of their denied path.
+- Deny the paths that matter most, instead of only not granting them.
+- After running untrusted code, check the resolved paths with
+  `lilbox profile show --all`.
 
 Review narrow grants with `lilbox check` and `policy`. See the
 [profile reference](profiles.md) for effective permissions and the

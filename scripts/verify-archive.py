@@ -34,8 +34,9 @@ def verify(archive):
                     destination.chmod(member.mode & 0o777)
         package = root / name
         for entry in ('lilbox', 'README.md', 'LICENSE', 'CHANGELOG.md', 'install.sh',
-                      'profiles/macos/default.toml', 'profiles/macos/isolated.toml',
-                      'profiles/linux/default.toml', 'profiles/linux/isolated.toml', 'profiles/permissive.toml', 'docs/LILBOX-AGENTS.md',
+                      'profiles/macos/default.toml', 'profiles/macos/isolated.toml', 'profiles/macos/pi.toml',
+                      'profiles/linux/default.toml', 'profiles/linux/isolated.toml', 'profiles/linux/pi.toml',
+                      'profiles/permissive.toml', 'docs/LILBOX-AGENTS.md',
                       'examples/README.md', 'docs/design.md', 'docs/profiles.md',
                       'docs/development.md', 'docs/security.md'):
             assert (package / entry).is_file(), f'Missing {entry}'
@@ -71,10 +72,10 @@ def verify(archive):
         command = [str(binary), '--config-dir', str(config)]
         assert (config / 'AGENTS.md').read_bytes() == (package / 'docs/LILBOX-AGENTS.md').read_bytes()
         platform = 'macos' if sys.platform == 'darwin' else 'linux'
-        for profile in ('default', 'isolated', 'permissive'):
+        for profile in ('default', 'isolated', 'permissive', 'pi'):
             source = package / 'profiles' / ('' if profile == 'permissive' else platform) / f'{profile}.toml'
             assert (config / f'{profile}.toml').read_bytes() == source.read_bytes()
-        for profile in ('default', 'isolated'):
+        for profile in ('default', 'isolated', 'pi'):
             result = subprocess.run(command + ['-p', profile, 'exec', '/bin/sh', '-c', 'printf archive-ok'],
                                     env=env, cwd=work, capture_output=True, check=True)
             assert result.stdout == b'archive-ok'

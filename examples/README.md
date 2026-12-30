@@ -1,12 +1,13 @@
 # Example profiles
 
-These are editable starting points. The installer copies only the shipped
-`default`, `permissive`, and `isolated` profiles plus AGENTS.md; it does not install this gallery.
+These are editable starting points. The installer copies only the shipped `default`,
+`permissive`, `isolated`, and `pi` profiles plus AGENTS.md; it does not install this gallery.
 
 | Profile | Parent | Effective behavior |
 | --- | --- | --- |
 | [work.toml](work.toml) | `default` | Closed coding filesystem/online network with extra private-path denies, company-variable drops, and editor/pager settings. |
 | [codex.toml](codex.toml) | `work` | Adds a customer-data deny and explicitly keeps `OPENAI_API_KEY`. Demonstrates a four-profile chain including isolated. |
+| [docker.toml](docker.toml) | `default` | Reopens the denied Docker socket with `filesystem.override`. **Docker access usually means host file access.** Written for macOS; its comments give the Linux settings. |
 | [work-offline.toml](work-offline.toml) | `work` | Keeps the closed coding filesystem grants, denies networking, drops proxy variables, and overrides just the pager setting. |
 | [workspace-offline.toml](workspace-offline.toml) | None | Closed baseline: system reads, CWD read/write, basic runtime, and scratch storage; no networking or general environment inheritance. |
 | [workspace-online.toml](workspace-online.toml) | `workspace-offline` | Retains closed filesystem grants and denies; allows networking/native trust services and explicitly keeps proxy/CA variables. |
@@ -16,8 +17,9 @@ in the selected configuration directory takes precedence over the embedded
 fallback and can change its behavior. The workspace profiles are independent of
 `default` and `isolated`.
 
-All examples keep built-in credential protection. Explicit denies, including
-CWD `.env`/`.env.local` and all configuration dependencies, override grants.
+All examples keep built-in credential protection. Denies, including CWD
+`.env`/`.env.local` and all configuration dependencies, beat ordinary grants. Only
+`docker` makes an exception, with an [override](../docs/profiles.md#rule-precedence).
 Online profiles retain native macOS certificate service access; direct private
 keychain file access is still denied. Offline profiles also restrict the common
 credential service Mach lookups. Scratch uses `.lilbox/tmp` when `.lilbox/` exists, otherwise per-run private
@@ -69,7 +71,8 @@ lilbox -p codex codex
 `work.toml`. No `default.toml` copy is required: the built-in fallback is available.
 
 Child scalars override; lists append and deduplicate; `environment.set` merges by
-exact key. Empty lists do not erase inherited entries, and deny/drop rules win.
+exact key. Empty lists do not erase inherited entries. Deny/drop rules win, except
+over a qualifying `filesystem.override`.
 Use [the configuration guide](../README.md#profiles) and
 [the complete permissions reference](../docs/profiles.md) when adapting these
 examples. Run `lilbox check` from the intended working directory after editing.
@@ -80,3 +83,4 @@ Check reports these omissions as warnings, so strict mode may fail on a fresh
 filesystem. Review the ignored paths and understand that later creation/access can
 be allowed. See [Linux permissions](../docs/profiles.md#linux-bubblewrap-permissions).
 The workspace profiles include system library/configuration grants for both OSes.
+The `docker` example is refused on Linux until you apply the settings in its comments.

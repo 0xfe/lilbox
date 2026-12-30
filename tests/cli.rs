@@ -106,7 +106,7 @@ fn check_aggregates_errors_without_leaking_assignments_or_writing_files() {
         "environment.keep",
         "NODE_OPTIONS",
         "BAD=NAME",
-        "6 profile(s)",
+        "7 profile(s)",
     ] {
         assert!(text.contains(expected), "missing {expected}: {text}");
     }
@@ -176,7 +176,7 @@ fn check_missing_directory_and_clean_examples() {
     let output = check_fixture(root.path()).arg("check").output().unwrap();
     assert!(output.status.success());
     let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("3 profile(s), 0 error(s)"), "{text}");
+    assert!(text.contains("4 profile(s), 0 error(s)"), "{text}");
     #[cfg(target_os = "macos")]
     assert!(text.contains("1 warning(s)"), "{text}");
 }
