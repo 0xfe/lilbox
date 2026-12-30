@@ -25,19 +25,12 @@ const DNS_LABEL: &str = if cfg!(target_os = "macos") {
 };
 
 /// Fixed OS tool that exercises name lookup inside the selected profile.
-/// macOS: mDNSResponder answers this name itself, so nothing leaves the host. nc uses
-/// the system resolver; dig and host do not, and curl special-cases localhost.
+/// macOS: mDNSResponder answers this name itself, so nothing leaves the host. Only the
+/// plain name works everywhere: macOS 15 does not resolve names below `.localhost`. nc
+/// uses the system resolver; dig and host do not, and curl special-cases localhost.
 /// Linux: only read the resolver configuration.
 const DNS_PROBE: &[&str] = if cfg!(target_os = "macos") {
-    &[
-        "/usr/bin/nc",
-        "-v",
-        "-z",
-        "-G",
-        "1",
-        "lilbox-probe.localhost",
-        "9",
-    ]
+    &["/usr/bin/nc", "-v", "-z", "-G", "1", "localhost", "9"]
 } else {
     &["/usr/bin/cat", "/etc/resolv.conf"]
 };
@@ -172,8 +165,7 @@ fn interpret_lookup(success: bool, log: &str) -> Lookup {
         // Reaching the connection attempt, even a refused one, means the name resolved.
         if success || log.contains("connectx to") {
             return Lookup::Works(
-                "lilbox-probe.localhost resolved inside the selected profile (answered on this host)"
-                    .into(),
+                "localhost resolved inside the selected profile (answered on this host)".into(),
             );
         } else if log.contains("getaddrinfo") {
             return Lookup::Broken(format!("name lookup failed: {detail}"));
@@ -514,8 +506,7 @@ mod tests {
             Lookup::Broken(message) if message.contains(broken)
         ));
         assert!(matches!(interpret_lookup(true, ""), Lookup::Works(_)));
-        let refused =
-            "nc: connectx to lilbox-probe.localhost port 9 (tcp) failed: Connection refused";
+        let refused = "nc: connectx to localhost port 9 (tcp) failed: Connection refused";
         assert_eq!(
             matches!(interpret_lookup(false, refused), Lookup::Works(_)),
             cfg!(target_os = "macos")
