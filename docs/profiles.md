@@ -72,7 +72,7 @@ lilbox doctor claude    # locate without executing claude
 | Backend | Requires an executable native launcher at its fixed system path. |
 | Actual startup | Runs `/usr/bin/true` through embedded `isolated` policy with disposable HOME/CWD/config. Linux exercises user/mount/PID/network namespaces, seccomp, and private tmpfs; macOS exercises Seatbelt. |
 | Configuration | Loads the selected chain with normal trust rules, validates scratch paths, renders policy, and builds the filtered environment. |
-| Name resolution | macOS: resolves `localhost` inside the selected profile when it is online. Linux: checks that `/etc/resolv.conf` is readable there. |
+| Name resolution | macOS: resolves `lilbox-probe.localhost` inside the selected profile when it is online. Skipped if the host cannot resolve that name either, as on macOS 15; blocking rules are still reported. Linux: checks that `/etc/resolv.conf` is readable there. |
 | Executable | Searches the filtered PATH or explicit path, checks host executability, and reports static execute permission. Never runs the requested program. |
 
 - Failures include a remedy; independent checks continue. Exit 1 means a failure.

@@ -349,11 +349,18 @@ fn online_profiles_resolve_names_through_the_system_resolver() {
         "closed_ipc",
         "version=1\nextends='default'\n[runtime]\nservice_ipc=true",
     );
+    // The first name needs no network, but macOS 15 does not resolve it. The second
+    // needs one. Both need the resolver, unlike `localhost`, which is in /etc/hosts.
+    let name = ["lilbox-probe.localhost", "example.com"]
+        .into_iter()
+        .find(|name| std::net::ToSocketAddrs::to_socket_addrs(&(*name, 80)).is_ok())
+        .expect("no test name resolves on this host; macOS 15 needs a network");
     let args = [
         "/usr/bin/perl",
         "-MSocket",
         "-e",
-        "my ($e) = Socket::getaddrinfo('localhost', '80'); die \"$e\\n\" if $e",
+        "my ($e) = Socket::getaddrinfo($ARGV[0], '80'); die \"$e\\n\" if $e",
+        name,
     ];
     for profile in ["default", "open_no_ipc", "closed_ipc", "permissive"] {
         succeeds(&f.run(profile, &args));
