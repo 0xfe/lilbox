@@ -4,12 +4,23 @@
 use crate::{
     config::{LoadedProfile, Mode, Network},
     display, environment,
-    policy::{ContextPaths, Policy, path_aliases, resolve_path},
-    rules::{Access, Effect},
+    policy::{
+        CREDENTIAL_PATHS, ContextPaths, Policy, canonicalize_future, expand_path, path_aliases,
+        resolve_path,
+    },
+    rules::{Access, Effect, Rule, Verdict},
 };
 use anyhow::{Result, bail};
 use clap::ValueEnum;
-use std::{ffi::OsString, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
+
+/// Socket that macOS name lookup uses. The Seatbelt backend keeps it open in online
+/// profiles when `service_ipc` is false, so queries must not report it as blocked.
+pub const MACOS_RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
 
 /// Supported policy questions; path writes mean content writes or ordinary creation.
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -20,6 +31,8 @@ pub enum Capability {
     WritePath,
     /// Execute a file, subject to its runtime and library dependencies.
     ExecutePath,
+    /// Connect to a Unix socket by path, such as a Docker or SSH agent socket.
+    ConnectSocket,
     /// Pass an environment variable by name; values are never displayed.
     ReadEnv,
     /// Use networking (this profile has no endpoint-specific rules).
@@ -44,6 +57,29 @@ fn answer(allowed: bool, reason: impl Into<String>) -> Answer {
         reason: reason.into(),
         advice: Vec::new(),
     }
+}
+
+/// Name the file that a repair should edit, after any line needed to create it.
+/// Embedded profiles have no file, so their repair goes in a new project child.
+fn edit_target(loaded: &LoadedProfile) -> (Option<String>, String) {
+    if loaded.documents.last().is_some_and(|d| d.embedded) {
+        let parent = loaded.chain.last().unwrap();
+        let create = format!(
+            "The selected profile is embedded. Create an editable project child with `lilbox init --project --extends {parent}`; if local policy already exists, review its extends before editing it. Run without -p to select local policy."
+        );
+        (Some(create), ".lilbox/profile.toml".into())
+    } else {
+        (None, loaded.selection())
+    }
+}
+
+/// Repair instructions that add one list entry to a table of the selected profile.
+fn add_entry(loaded: &LoadedProfile, table: &str, key: &str, value: &str) -> Vec<String> {
+    let (create, file) = edit_target(loaded);
+    let mut lines: Vec<_> = create.into_iter().collect();
+    lines.push(format!("Add this to {file} (preserve existing entries):"));
+    lines.extend([format!("[{table}]"), format!("{key} = [{value}]")]);
+    lines
 }
 
 /// Explain every applicable name filter and the narrowest editable repair.
@@ -147,20 +183,11 @@ fn environment_answer(loaded: &LoadedProfile, paths: &ContextPaths, input: &str)
             ));
         }
         if !inherits || !sensitive.is_empty() {
-            if loaded
-                .documents
-                .last()
-                .is_some_and(|document| document.embedded)
-            {
-                let parent = loaded.chain.last().unwrap();
-                result.advice.push(format!("The selected profile is embedded. Create an editable project child with `lilbox init --project --extends {parent}`; if local policy already exists, review its extends before editing it. Run without -p to select local policy."));
-                result.advice.push("Add this exact name to environment.keep in .lilbox/profile.toml (preserve existing keep entries):".into());
-            } else {
-                result.advice.push(format!(
-                    "Add this exact name to environment.keep in {} (preserve existing keep entries):",
-                    loaded.selection()
-                ));
-            }
+            let (create, file) = edit_target(loaded);
+            result.advice.extend(create);
+            result.advice.push(format!(
+                "Add this exact name to environment.keep in {file} (preserve existing keep entries):"
+            ));
             result
                 .advice
                 .extend(["[environment]".into(), format!("keep = [{input:?}]")]);
@@ -182,6 +209,350 @@ fn environment_answer(loaded: &LoadedProfile, paths: &ContextPaths, input: &str)
     }
     result.reason = reasons.join("; ");
     Ok(result)
+}
+
+/// Name a rule by key, configured path, and source profile, noting symlinks.
+pub fn describe(rule: &Rule) -> String {
+    let target = if rule.written == rule.resolved {
+        String::new()
+    } else {
+        format!(" -> {}", rule.resolved.display())
+    };
+    format!(
+        "{} {}{target} [{}]",
+        rule.field,
+        rule.written.display(),
+        rule.origin
+    )
+}
+
+/// The key of `[filesystem]` or `[filesystem.override]` that gives an access.
+pub fn access_key(access: Access) -> &'static str {
+    match access {
+        Access::Read => "allow_read",
+        Access::Write => "allow_write",
+        Access::Socket => "allow_sockets",
+    }
+}
+
+/// Quote a path for a profile, using `~/` below the home directory.
+pub fn toml_path(path: &Path, paths: &ContextPaths) -> String {
+    let text = match path.strip_prefix(&paths.home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.display().to_string(),
+    };
+    toml::Value::String(text).to_string()
+}
+
+/// Find the spelling that lets an override in the selected profile reopen a denied
+/// path, or explain why none can. Candidates are judged by the enforced precedence
+/// rule itself, so the advice cannot promise something that a launch would ignore.
+pub fn override_path(
+    loaded: &LoadedProfile,
+    policy: &Policy,
+    written: &Path,
+    access: Access,
+) -> Result<PathBuf, String> {
+    let resolved = canonicalize_future(written).map_err(|error| format!("{error:#}"))?;
+    let aliases = BTreeSet::from([written.to_path_buf(), resolved.clone()]);
+    let denies: Vec<_> = policy.denies().filter(|d| d.matches(&aliases)).collect();
+    if denies.iter().any(|d| d.locked) {
+        return Err("lilbox configuration is always denied and cannot be overridden".into());
+    }
+    // An embedded profile is not editable; its repair goes in a later child.
+    let embedded = loaded.documents.last().is_some_and(|d| d.embedded);
+    let layer = loaded.documents.len() + usize::from(embedded);
+    // An override must be written inside each deny as that deny was written, so
+    // also translate the queried target back into each deny's own spelling.
+    let translated = denies.iter().filter_map(|deny| {
+        let rest = resolved.strip_prefix(&deny.resolved).ok()?;
+        Some(deny.written.join(rest).components().collect())
+    });
+    for candidate in std::iter::once(written.to_path_buf()).chain(translated) {
+        let rule = Rule {
+            effect: Effect::Override(access),
+            written: candidate,
+            resolved: resolved.clone(),
+            layer,
+            locked: false,
+            field: "filesystem.override",
+            origin: String::new(),
+        };
+        if canonicalize_future(&rule.written).is_ok_and(|p| p == resolved)
+            && denies.iter().all(|deny| rule.beats(deny))
+            && !rule.escapes(&policy.rules)
+        {
+            return Ok(rule.written);
+        }
+    }
+    if let Some(deny) = denies
+        .iter()
+        .find(|d| d.layer == layer && d.resolved == resolved)
+    {
+        return Err(format!(
+            "profile {} itself denies exactly this path; remove its {} entry instead",
+            deny.origin, deny.field
+        ));
+    }
+    Err(format!(
+        "a symlink connects separately denied paths here; ask about {} instead",
+        resolved.display()
+    ))
+}
+
+/// Explain a deny, and show the exact override that would reopen the path.
+fn denied(
+    loaded: &LoadedProfile,
+    policy: &Policy,
+    paths: &ContextPaths,
+    written: &Path,
+    aliases: &BTreeSet<PathBuf>,
+    access: Access,
+    deny: &Rule,
+) -> Answer {
+    // A locked deny decides whatever else matches, because nothing can beat it.
+    let locked = policy.denies().find(|d| d.locked && d.matches(aliases));
+    let deny = locked.unwrap_or(deny);
+    let mut result = answer(false, format!("denied by {}", describe(deny)));
+    match override_path(loaded, policy, written, access) {
+        Ok(path) => {
+            if path != written {
+                result.advice.push(format!(
+                    "{} leads through a symlink; an override must name the denied path itself.",
+                    written.display()
+                ));
+            }
+            result.advice.extend(add_entry(
+                loaded,
+                "filesystem.override",
+                access_key(access),
+                &toml_path(&path, paths),
+            ));
+        }
+        Err(obstacle) => result
+            .advice
+            .push(format!("No override can reopen this path: {obstacle}.")),
+    }
+    result
+}
+
+/// Explain the grant that permits an access, and any deny that it reopens.
+fn granted(policy: &Policy, aliases: &BTreeSet<PathBuf>, rule: &Rule) -> Answer {
+    let deny = policy
+        .denies()
+        .filter(|d| rule.beats(d) && d.matches(aliases))
+        .max_by_key(|d| d.resolved.components().count());
+    answer(
+        true,
+        match deny {
+            Some(deny) => format!("reopened by {}, beating {}", describe(rule), describe(deny)),
+            None => format!("covered by grant {}", describe(rule)),
+        },
+    )
+}
+
+/// Evaluate file access with the platform's meaning of a socket override: Linux can
+/// only make the whole path visible, while macOS opens the connection alone.
+fn path_verdict<'a>(
+    policy: &'a Policy,
+    aliases: &BTreeSet<PathBuf>,
+    access: Access,
+) -> Verdict<'a> {
+    if !cfg!(target_os = "linux") || access == Access::Write {
+        return policy.verdict(aliases, access);
+    }
+    let socket = policy.verdict(aliases, Access::Socket);
+    if socket.allowed && socket.rule.is_some() {
+        socket
+    } else {
+        policy.verdict(aliases, Access::Read)
+    }
+}
+
+/// Explain file access, or on Linux socket visibility, for one path. `access` also
+/// selects the override that a denied caller is told to add.
+fn path_answer(
+    loaded: &LoadedProfile,
+    policy: &Policy,
+    paths: &ContextPaths,
+    input: &str,
+    access: Access,
+    execute: bool,
+) -> Result<Answer> {
+    let aliases = resolve_path(input, paths)?;
+    let written: PathBuf = expand_path(input, paths)?.components().collect();
+    let mut verdict = path_verdict(policy, &aliases, access);
+    // Linux mounts only paths that exist at startup, so an absent grant gives
+    // nothing and the nearest existing ancestor decides. Launch creates requested
+    // scratch storage first, so the scratch grant counts even before it exists.
+    let mut absent = None;
+    if let Some(rule) = verdict.rule.filter(|_| cfg!(target_os = "linux")) {
+        let scratch = loaded.profile.runtime.temporary_directory
+            && path_aliases(&paths.temporary)?.contains(&rule.resolved);
+        if verdict.allowed && !scratch && !rule.resolved.try_exists()? {
+            let existing = rule.resolved.ancestors().find(|p| p.exists());
+            let existing = existing.unwrap_or(Path::new("/")).to_path_buf();
+            verdict = path_verdict(policy, &BTreeSet::from([existing]), access);
+            absent = Some(rule);
+        }
+    }
+    let note = absent.map_or(String::new(), |rule| {
+        format!(
+            "; {} does not exist at startup, so Linux cannot apply it",
+            describe(rule)
+        )
+    });
+    if let Some(deny) = verdict.rule.filter(|r| r.effect == Effect::Deny) {
+        let mut result = denied(loaded, policy, paths, &written, &aliases, access, deny);
+        if let Some(rule) = absent.filter(|r| matches!(r.effect, Effect::Override(_))) {
+            // The profile already contains the right override; only its target is missing.
+            result.advice = vec![format!(
+                "Create {} before launching so that the override can apply.",
+                rule.written.display()
+            )];
+        }
+        result.reason.push_str(&note);
+        return Ok(result);
+    }
+    // Native runtime mounts and device operations are not ordinary subtree grants.
+    // Give an honest indeterminate answer rather than inventing an allow/deny.
+    if cfg!(target_os = "linux")
+        && aliases
+            .iter()
+            .any(|p| ["/proc", "/dev", "/sys"].iter().any(|r| p.starts_with(r)))
+    {
+        return Ok(Answer { allowed: None, advice: Vec::new(), reason: "Linux private runtime mounts have operation-specific permissions; inspect `lilbox policy`".into() });
+    }
+    if execute && policy.mode == Mode::Closed && !policy.basic_runtime {
+        return Ok(answer(
+            false,
+            format!(
+                "closed mode requires runtime.basic for execution (runtime.basic = false [{}])",
+                loaded.origin("runtime.basic", None)
+            ),
+        ));
+    }
+    if let Some(rule) = verdict.rule {
+        return Ok(granted(policy, &aliases, rule));
+    }
+    let mode = loaded.origin("mode", None);
+    if policy.mode == Mode::Open {
+        return Ok(answer(
+            true,
+            format!("open filesystem baseline and no deny covers this path (mode = open [{mode}])"),
+        ));
+    }
+    if policy.basic_runtime
+        && aliases
+            .iter()
+            .any(|p| p == Path::new("/") || p.starts_with("/dev"))
+    {
+        return Ok(Answer { allowed: None, advice: Vec::new(), reason: "basic runtime has operation-specific device/root permissions; inspect `lilbox policy`".into() });
+    }
+    Ok(answer(
+        false,
+        format!("closed filesystem baseline with no matching grant (mode = closed [{mode}]){note}"),
+    ))
+}
+
+/// Explain connecting to a named Unix socket. Networking, service IPC, and path
+/// rules can each block it, and the repair differs for each.
+fn socket_answer(
+    loaded: &LoadedProfile,
+    policy: &Policy,
+    paths: &ContextPaths,
+    input: &str,
+) -> Result<Answer> {
+    let aliases = resolve_path(input, paths)?;
+    let written: PathBuf = expand_path(input, paths)?.components().collect();
+    let (create, file) = edit_target(loaded);
+    // Repair for a scalar setting, which replaces the inherited value.
+    let set = |lines: &[&str]| -> Vec<String> {
+        let heading = format!("Set this in {file}:");
+        create
+            .iter()
+            .cloned()
+            .chain([heading])
+            .chain(lines.iter().map(|line| line.to_string()))
+            .collect()
+    };
+    if policy.network == Network::Deny {
+        let origin = loaded.origin("network", None);
+        let mut result = answer(
+            false,
+            format!("network = \"deny\" [{origin}] blocks every socket, including Unix sockets"),
+        );
+        result.advice = set(&["network = \"allow\""]);
+        result.advice.push("This enables all networking. No socket override can apply without it; ask again afterwards, because runtime.service_ipc and path rules still apply.".into());
+        return Ok(result);
+    }
+    let ipc = format!(
+        "runtime.service_ipc = {} [{}]",
+        policy.service_ipc,
+        loaded.origin("runtime.service_ipc", None)
+    );
+    if cfg!(target_os = "linux") {
+        if !policy.service_ipc {
+            let mut result = answer(
+                false,
+                format!("{ipc} blocks every Unix socket through seccomp"),
+            );
+            result.advice = set(&["[runtime]", "service_ipc = true"]);
+            result.advice.push("Linux cannot open a single socket while service IPC is off. This enables service IPC broadly; ask again afterwards, because path rules still apply.".into());
+            return Ok(result);
+        }
+        // Visibility is the only per-path control, so the file rules decide.
+        let mut result = path_answer(loaded, policy, paths, input, Access::Socket, false)?;
+        result.reason = format!("{ipc}; path visibility decides: {}", result.reason);
+        if result.allowed == Some(false) {
+            if result.advice.is_empty() {
+                let path = toml_path(&written, paths);
+                result.advice = add_entry(loaded, "filesystem", "allow_read", &path);
+            }
+            result
+                .advice
+                .push("On Linux a reachable socket path is also readable.".into());
+        }
+        return Ok(result);
+    }
+    let verdict = policy.verdict(&aliases, Access::Socket);
+    let resolver = aliases.contains(Path::new(MACOS_RESOLVER_SOCKET));
+    let file_note = "A socket override does not allow reading files there.";
+    match verdict.rule {
+        Some(deny) if !verdict.allowed => {
+            let access = Access::Socket;
+            let mut result = denied(loaded, policy, paths, &written, &aliases, access, deny);
+            if !policy.service_ipc && !resolver {
+                result.reason.push_str(&format!("; {ipc} also blocks it"));
+            }
+            result.advice.push(file_note.into());
+            Ok(result)
+        }
+        Some(rule) => {
+            let mut result = granted(policy, &aliases, rule);
+            if !policy.service_ipc {
+                result.reason.push_str(&format!(" and {ipc}"));
+            }
+            result.advice.push(file_note.into());
+            Ok(result)
+        }
+        None if verdict.allowed => Ok(answer(
+            true,
+            format!("{ipc} and no deny covers this path; sockets need no filesystem grant"),
+        )),
+        None if resolver => Ok(answer(
+            true,
+            format!("name lookup uses this socket, so it stays open despite {ipc}"),
+        )),
+        None => {
+            let mut result = answer(false, format!("{ipc} blocks Unix sockets"));
+            let path = toml_path(&written, paths);
+            result.advice = add_entry(loaded, "filesystem.override", "allow_sockets", &path);
+            result.advice.push(file_note.into());
+            Ok(result)
+        }
+    }
 }
 
 /// Explain one capability using the same resolved policy and environment as launch.
@@ -208,69 +579,15 @@ pub fn cani(
     }
     let input = argument
         .ok_or_else(|| anyhow::anyhow!("this capability requires a path or environment name"))?;
-    if matches!(capability, Capability::ReadEnv) {
-        return environment_answer(loaded, paths, input);
+    let path = |access, execute| path_answer(loaded, policy, paths, input, access, execute);
+    match capability {
+        Capability::ReadPath => path(Access::Read, false),
+        Capability::WritePath => path(Access::Write, false),
+        Capability::ExecutePath => path(Access::Read, true),
+        Capability::ConnectSocket => socket_answer(loaded, policy, paths, input),
+        Capability::ReadEnv => environment_answer(loaded, paths, input),
+        Capability::Network => unreachable!("answered above"),
     }
-    let aliases = resolve_path(input, paths)?;
-    let access = if matches!(capability, Capability::WritePath) {
-        Access::Write
-    } else {
-        Access::Read
-    };
-    let verdict = policy.verdict(&aliases, access);
-    if let Some(deny) = verdict.rule.filter(|r| r.effect == Effect::Deny) {
-        return Ok(answer(
-            false,
-            format!("denied by {}", deny.resolved.display()),
-        ));
-    }
-    // Native runtime mounts and device operations are not ordinary subtree grants.
-    // Give an honest indeterminate answer rather than inventing an allow/deny.
-    if cfg!(target_os = "linux")
-        && aliases
-            .iter()
-            .any(|p| ["/proc", "/dev", "/sys"].iter().any(|r| p.starts_with(r)))
-    {
-        return Ok(Answer { allowed: None, advice: Vec::new(), reason: "Linux private runtime mounts have operation-specific permissions; inspect `lilbox policy`".into() });
-    }
-    if policy.mode == Mode::Open {
-        return Ok(answer(
-            true,
-            "open filesystem baseline; explicit denies checked first",
-        ));
-    }
-    if matches!(capability, Capability::ExecutePath) && !policy.basic_runtime {
-        return Ok(answer(
-            false,
-            "closed mode requires runtime.basic for execution",
-        ));
-    }
-    // Launch creates requested scratch storage before Linux mount planning, so
-    // the implicit scratch grant also covers a not-yet-created directory.
-    let scratch = path_aliases(&paths.temporary)?;
-    if let Some(rule) = verdict.rule {
-        let grant = &rule.resolved;
-        if !cfg!(target_os = "linux")
-            || grant.try_exists()?
-            || (loaded.profile.runtime.temporary_directory && scratch.contains(grant))
-        {
-            return Ok(answer(
-                true,
-                format!("covered by grant {}", grant.display()),
-            ));
-        }
-    }
-    if policy.basic_runtime
-        && aliases
-            .iter()
-            .any(|p| p == Path::new("/") || p.starts_with("/dev"))
-    {
-        return Ok(Answer { allowed: None, advice: Vec::new(), reason: "basic runtime has operation-specific device/root permissions; inspect `lilbox policy`".into() });
-    }
-    Ok(answer(
-        false,
-        "closed filesystem baseline with no matching grant",
-    ))
 }
 
 /// Append a styled section heading to a profile report.
@@ -323,38 +640,60 @@ fn list(output: &mut String, label: &str, items: Vec<(String, String)>, all: boo
     }
 }
 
-/// Find why a resolved path was granted/denied, including implicit runtime restrictions.
-fn path_origin(loaded: &LoadedProfile, paths: &ContextPaths, path: &Path, field: &str) -> String {
-    let inputs = match field {
-        "filesystem.allow_read" => &loaded.profile.filesystem.allow_read,
-        "filesystem.allow_write" => &loaded.profile.filesystem.allow_write,
-        _ => &loaded.profile.filesystem.deny,
-    };
-    for input in inputs {
-        if resolve_path(input, paths).is_ok_and(|p| p.contains(path)) {
-            return loaded.origin(field, Some(input));
+/// Label a rule's source, naming the setting when it is not an ordinary list entry.
+fn rule_origin(rule: &Rule) -> String {
+    let implicit = [
+        "filesystem.protect_credentials",
+        "runtime.temporary_directory",
+    ];
+    if implicit.contains(&rule.field) {
+        format!("{}: {}", rule.field, rule.origin)
+    } else {
+        rule.origin.clone()
+    }
+}
+
+/// Both spellings of every rule with this effect. The first profile that introduces
+/// a path is its origin, because lists are additive.
+fn path_entries(policy: &Policy, effect: Effect) -> Vec<(String, String)> {
+    let mut entries = BTreeMap::new();
+    for rule in policy.rules.iter().filter(|r| r.effect == effect) {
+        for path in rule.paths() {
+            entries.entry(path).or_insert_with(|| rule_origin(rule));
         }
     }
-    if field == "filesystem.allow_write" {
-        return format!(
-            "runtime.temporary_directory: {}",
-            loaded.origin("runtime.temporary_directory", None)
-        );
-    }
-    if path_aliases(&paths.config).is_ok_and(|p| p.contains(path))
-        || path_aliases(&paths.cwd.join(".lilbox/profile.toml")).is_ok_and(|p| p.contains(path))
-        || loaded
-            .sources
-            .iter()
-            .any(|p| path_aliases(p).is_ok_and(|a| a.contains(path)))
-    {
-        "mandatory configuration protection".into()
-    } else {
-        format!(
-            "filesystem.protect_credentials: {}",
-            loaded.origin("filesystem.protect_credentials", None)
-        )
-    }
+    entries
+        .into_iter()
+        .map(|(path, origin)| (path.display().to_string(), origin))
+        .collect()
+}
+
+/// Origins of absent Linux denies. Their rules were dropped at startup, so match the
+/// remaining paths against the inputs that could have produced them.
+fn ignored_entries(
+    loaded: &LoadedProfile,
+    policy: &Policy,
+    paths: &ContextPaths,
+) -> Vec<(String, String)> {
+    let names = |input: &str, path: &PathBuf| {
+        resolve_path(input, paths).is_ok_and(|aliases| aliases.contains(path))
+    };
+    let origin = |path: &PathBuf| {
+        let configured = &loaded.profile.filesystem.deny;
+        if let Some(input) = configured.iter().find(|input| names(input, path)) {
+            loaded.origin("filesystem.deny", Some(input))
+        } else if CREDENTIAL_PATHS.iter().any(|input| names(input, path)) {
+            let field = "filesystem.protect_credentials";
+            format!("{field}: {}", loaded.origin(field, None))
+        } else {
+            "mandatory configuration protection".into()
+        }
+    };
+    policy
+        .ignored_denies
+        .iter()
+        .map(|path| (path.display().to_string(), origin(path)))
+        .collect()
 }
 
 /// Display effective permissions and optional per-field/per-item inheritance origins.
@@ -424,46 +763,14 @@ pub fn show(
         origins,
     );
 
-    for (label, field, entries) in [
-        (
-            "filesystem.allow_read",
-            "filesystem.allow_read",
-            &policy.paths(Effect::Allow(Access::Read)),
-        ),
-        (
-            "filesystem.allow_write",
-            "filesystem.allow_write",
-            &policy.paths(Effect::Allow(Access::Write)),
-        ),
-        (
-            "filesystem.deny",
-            "filesystem.deny",
-            &policy.paths(Effect::Deny),
-        ),
-        (
-            "Ignored absent denies (Linux)",
-            "filesystem.deny",
-            &policy.ignored_denies,
-        ),
-    ] {
-        if label == "Ignored absent denies (Linux)" && entries.is_empty() {
-            continue;
-        }
-        list(
-            &mut output,
-            label,
-            entries
-                .iter()
-                .map(|path| {
-                    (
-                        path.display().to_string(),
-                        path_origin(loaded, paths, path, field),
-                    )
-                })
-                .collect(),
-            all,
-            origins,
-        );
+    for (field, _, effect) in p.filesystem.rules() {
+        let entries = path_entries(policy, effect);
+        list(&mut output, field, entries, all, origins);
+    }
+    if !policy.ignored_denies.is_empty() {
+        let entries = ignored_entries(loaded, policy, paths);
+        let label = "Ignored absent denies (Linux)";
+        list(&mut output, label, entries, all, origins);
     }
     heading(&mut output, "Environment", color);
     scalar(

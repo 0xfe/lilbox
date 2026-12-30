@@ -1,13 +1,45 @@
-//! Host diagnostics with an actual, bounded sandbox startup probe.
+//! Host diagnostics with actual, bounded sandbox probes of startup and name lookup.
 //! The requested executable is only located and inspected; it is never run.
 
-use crate::{backend, config, display, environment, inspect, policy::ContextPaths, temporary};
+use crate::{
+    backend, config, display, environment, inspect, launch,
+    policy::{ContextPaths, Policy},
+    temporary,
+};
 use anyhow::{Context, Result, bail};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, ExitStatus, Stdio},
     time::{Duration, Instant},
+};
+
+/// Longest time that one probe may run before it is killed.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Finding label; Linux has no lookup that is guaranteed to stay on this host.
+const DNS_LABEL: &str = if cfg!(target_os = "macos") {
+    "DNS"
+} else {
+    "DNS configuration"
+};
+
+/// Fixed OS tool that exercises name lookup inside the selected profile.
+/// macOS: mDNSResponder answers this name itself, so nothing leaves the host. nc uses
+/// the system resolver; dig and host do not, and curl special-cases localhost.
+/// Linux: only read the resolver configuration.
+const DNS_PROBE: &[&str] = if cfg!(target_os = "macos") {
+    &[
+        "/usr/bin/nc",
+        "-v",
+        "-z",
+        "-G",
+        "1",
+        "lilbox-probe.localhost",
+        "9",
+    ]
+} else {
+    &["/usr/bin/cat", "/etc/resolv.conf"]
 };
 
 /// Return executable regular files, checking the process user's access.
@@ -70,25 +102,18 @@ fn finding(label: &str, result: Result<String>, remedy: &str) -> bool {
     }
 }
 
-/// Start the embedded isolated profile through the real CLI/launch path.
-/// Disposable HOME/CWD/config prevent project overrides and contain macOS scratch.
-fn startup_probe() -> Result<String> {
-    let root = tempfile::tempdir()?;
-    let log = tempfile::tempfile()?;
-    let mut child = Command::new(std::env::current_exe()?)
-        .env_clear()
-        .env("HOME", root.path())
-        .env("NO_COLOR", "1")
-        .current_dir(root.path())
-        .arg("--config-dir")
-        .arg(root.path().join("config"))
-        .args(["-p", "isolated", "exec", "/usr/bin/true"])
+/// Run a prepared command to completion, killing it at the deadline. Return its
+/// status and the start of its error output; ordinary output is discarded.
+fn run_bounded(command: &mut Command) -> Result<(ExitStatus, String)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut log = tempfile::tempfile()?;
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log.try_clone()?)
         .spawn()
         .context("cannot start the sandbox probe")?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PROBE_TIMEOUT;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -96,24 +121,157 @@ fn startup_probe() -> Result<String> {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("sandbox startup timed out after 10 seconds");
+            bail!("probe timed out after {} seconds", PROBE_TIMEOUT.as_secs());
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    log.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    log.take(16384).read_to_end(&mut bytes)?;
+    Ok((status, String::from_utf8_lossy(&bytes).trim().to_owned()))
+}
+
+/// Start the embedded isolated profile through the real CLI/launch path.
+/// Disposable HOME/CWD/config prevent project overrides and contain macOS scratch.
+fn startup_probe() -> Result<String> {
+    let root = tempfile::tempdir()?;
+    let (status, log) = run_bounded(
+        Command::new(std::env::current_exe()?)
+            .env_clear()
+            .env("HOME", root.path())
+            .env("NO_COLOR", "1")
+            .current_dir(root.path())
+            .arg("--config-dir")
+            .arg(root.path().join("config"))
+            .args(["-p", "isolated", "exec", "/usr/bin/true"]),
+    )?;
     if !status.success() {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut log = log;
-        log.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        log.take(16384).read_to_end(&mut bytes)?;
-        bail!(
-            "sandbox probe exited {status}: {}",
-            String::from_utf8_lossy(&bytes)
-        );
+        bail!("sandbox probe exited {status}: {log}");
     }
     Ok(if cfg!(target_os = "linux") {
         "isolated /usr/bin/true succeeded: user/mount/PID/network namespaces, seccomp and private tmpfs initialized"
     } else { "isolated /usr/bin/true succeeded under Seatbelt" }.into())
+}
+
+/// What the name lookup probe established about the selected profile.
+#[derive(Debug, PartialEq)]
+enum Lookup {
+    /// Lookup, or on Linux its configuration, works.
+    Works(String),
+    /// Lookup is broken inside this profile.
+    Broken(String),
+    /// The probe could not tell, which is not evidence of a problem.
+    Unknown(String),
+}
+
+/// Interpret the probe's exit status and error output. Only the resolver's own error
+/// counts as a failure; a profile that cannot run the tool proves nothing.
+fn interpret_lookup(success: bool, log: &str) -> Lookup {
+    let detail = log.lines().next().unwrap_or("no error output").to_owned();
+    if cfg!(target_os = "macos") {
+        // Reaching the connection attempt, even a refused one, means the name resolved.
+        if success || log.contains("connectx to") {
+            return Lookup::Works(
+                "lilbox-probe.localhost resolved inside the selected profile (answered on this host)"
+                    .into(),
+            );
+        } else if log.contains("getaddrinfo") {
+            return Lookup::Broken(format!("name lookup failed: {detail}"));
+        }
+    } else if success {
+        return Lookup::Works("/etc/resolv.conf is readable inside the selected profile; no name was looked up, so this does not prove that DNS works".into());
+    } else if log.contains("/etc/resolv.conf") {
+        return Lookup::Broken(format!("cannot read the resolver configuration: {detail}"));
+    }
+    Lookup::Unknown(format!(
+        "{} could not run in this profile: {detail}",
+        DNS_PROBE[0]
+    ))
+}
+
+/// Test name lookup inside the selected profile. The profile's scratch capability is
+/// off, so no project or home directory is created; every other rule is unchanged.
+fn dns_probe(loaded: &mut config::LoadedProfile, paths: &ContextPaths) -> Result<Lookup> {
+    if !cfg!(any(target_os = "macos", target_os = "linux")) {
+        return Ok(Lookup::Unknown("no probe exists for this platform".into()));
+    }
+    loaded.profile.runtime.temporary_directory = false;
+    let policy = loaded.policy(paths)?;
+    if policy.network == config::Network::Deny {
+        let origin = loaded.origin("network", None);
+        return Ok(Lookup::Unknown(format!(
+            "the selected profile is offline (network = \"deny\" [{origin}])"
+        )));
+    }
+    let execute = inspect::Capability::ExecutePath;
+    let answer = inspect::cani(loaded, &policy, paths, execute, Some(DNS_PROBE[0]))?;
+    if answer.allowed != Some(true) {
+        return Ok(Lookup::Unknown(format!(
+            "the selected profile cannot run {}: {}",
+            DNS_PROBE[0], answer.reason
+        )));
+    }
+    if !executable(Path::new(DNS_PROBE[0])) {
+        return Ok(Lookup::Unknown(format!("{} is missing", DNS_PROBE[0])));
+    }
+    if cfg!(target_os = "linux") && std::fs::read("/etc/resolv.conf").is_err() {
+        return Ok(Lookup::Unknown(
+            "this host has no readable /etc/resolv.conf".into(),
+        ));
+    }
+    let environment = environment::build(&loaded.profile, paths, std::env::vars_os())?;
+    let argv: Vec<_> = DNS_PROBE.iter().map(Into::into).collect();
+    let backend = backend::current()?;
+    // Same confinement as a real launch. `prepared` owns the backend's descriptors.
+    let mut prepared = launch::confined(backend.as_ref(), &policy, &argv, environment)?;
+    loaded.revalidate()?;
+    let (status, log) = run_bounded(&mut prepared.command)?;
+    let result = interpret_lookup(status.success(), &log);
+    let Lookup::Broken(message) = result else {
+        return Ok(result);
+    };
+    // Name the responsible rule when the static policy already explains the failure.
+    let (capability, path) = dns_dependency();
+    let answer = inspect::cani(loaded, &policy, paths, capability, Some(path))?;
+    Ok(Lookup::Broken(if answer.allowed == Some(false) {
+        format!("{message}; {path}: {}", answer.reason)
+    } else {
+        message
+    }))
+}
+
+/// The one path that name lookup needs, as a query for `inspect::cani`.
+fn dns_dependency() -> (inspect::Capability, &'static str) {
+    if cfg!(target_os = "macos") {
+        (
+            inspect::Capability::ConnectSocket,
+            inspect::MACOS_RESOLVER_SOCKET,
+        )
+    } else {
+        (inspect::Capability::ReadPath, "/etc/resolv.conf")
+    }
+}
+
+/// Print the name lookup check; only a demonstrated failure fails doctor.
+fn check_dns(loaded: &mut config::LoadedProfile, paths: &ContextPaths) -> bool {
+    let result = match dns_probe(loaded, paths) {
+        Ok(Lookup::Works(message)) => Ok(message),
+        Ok(Lookup::Broken(message)) => Err(anyhow::anyhow!(message)),
+        Ok(Lookup::Unknown(reason)) => {
+            println!("SKIP {DNS_LABEL}: {}", display::safe(&reason));
+            return true;
+        }
+        Err(error) => Err(error),
+    };
+    finding(
+        DNS_LABEL,
+        result,
+        if cfg!(target_os = "macos") {
+            "Programs in this profile cannot resolve host names. Run `lilbox profile cani connect-socket /private/var/run/mDNSResponder` (with the same -p) to find a blocking rule, then remove or narrow it. If that is allowed, check that names resolve outside the sandbox, then rerun doctor."
+        } else {
+            "Programs in this profile probably cannot resolve host names. Run `lilbox profile cani read-path /etc/resolv.conf` (with the same -p) to find a blocking rule. If the file is a symlink, also add its path to filesystem.allow_read so that its target is mounted, then rerun doctor."
+        },
+    )
 }
 
 /// Map backend evidence to an explicit next step without altering host security policy.
@@ -157,7 +315,9 @@ fn configuration_remedy(error: &str) -> &'static str {
 
 /// Resolve common policy validation failures to the configuration knob that repairs them.
 fn policy_remedy(error: &str) -> &'static str {
-    if error.contains("temporary") || error.contains("scratch") || error.contains("0700") {
+    if error.contains("filesystem.override") {
+        "Correct the named [filesystem.override] entry: it must be a denied path, or something below one, written as the deny is written. Run `lilbox profile cani read-path PATH` for the exact entry; rerun `lilbox check`."
+    } else if error.contains("temporary") || error.contains("scratch") || error.contains("0700") {
         "Choose an owned, non-symlink mode-0700 directory using runtime.temp_dir, or use temp_dir = \"private\". Repair the specific unsafe scratch path named above; rerun doctor."
     } else if error.contains("runtime.basic") {
         "Set runtime.basic = true for ordinary command execution in a closed profile; rerun `lilbox check`."
@@ -176,7 +336,7 @@ fn check_executable(
     paths: &ContextPaths,
     env: &environment::ChildEnvironment,
     loaded: &config::LoadedProfile,
-    policy: &crate::policy::Policy,
+    policy: &Policy,
 ) -> bool {
     let path = match locate(program, paths, env) {
         Ok(path) => path,
@@ -211,7 +371,7 @@ fn check_executable(
     finding(
         "executable permission",
         permission,
-        "Add the executable's narrow directory to filesystem.allow_read. Remove or narrow any matching filesystem.deny in its defining profile; grants cannot override denies. Check `lilbox profile show --origins` and review interpreter/library grants.",
+        "Add the executable's narrow directory to filesystem.allow_read. If a deny blocks it, run `lilbox profile cani execute-path PATH` for the exact [filesystem.override] entry. Check `lilbox profile show --origins` and review interpreter/library grants.",
     )
 }
 
@@ -222,7 +382,9 @@ pub fn run(
     allow_shared: bool,
     program: Option<&OsStr>,
 ) -> Result<bool> {
-    println!("lilbox doctor (startup probe runs only /usr/bin/true; no network request)");
+    println!(
+        "lilbox doctor (probes run only fixed OS tools, never your program; no internet request)"
+    );
     let launcher = if cfg!(target_os = "macos") {
         "/usr/bin/sandbox-exec"
     } else {
@@ -251,7 +413,8 @@ pub fn run(
             .as_deref()
             .unwrap_or(""),
     );
-    passed &= finding("sandbox startup", probe, remedy);
+    let starts = finding("sandbox startup", probe, remedy);
+    passed &= starts;
     let loaded = config::load_selected(&paths.config, Some(&paths.cwd), selected, allow_shared);
     match loaded {
         Err(error) => {
@@ -259,10 +422,10 @@ pub fn run(
             finding("configuration trust/resolution", Err(error), remedy);
             passed = false;
             println!(
-                "SKIP executable discovery: selected configuration is invalid; repair it and rerun doctor."
+                "SKIP executable discovery and {DNS_LABEL}: selected configuration is invalid; repair it and rerun doctor."
             );
         }
-        Ok(loaded) => {
+        Ok(mut loaded) => {
             println!(
                 "PASS configuration trust/resolution: {}",
                 display::safe(&loaded.selection())
@@ -287,7 +450,7 @@ pub fn run(
                     let remedy = policy_remedy(&format!("{error:#}"));
                     passed &= finding("selected configuration", Err(error), remedy);
                     println!(
-                        "SKIP executable discovery: repair the selected configuration and rerun doctor."
+                        "SKIP executable discovery and {DNS_LABEL}: repair the selected configuration and rerun doctor."
                     );
                 }
                 Ok((policy, env)) => {
@@ -296,6 +459,13 @@ pub fn run(
                         .unwrap_or_else(|| "/bin/sh".into());
                     let program = program.unwrap_or(&shell);
                     passed &= check_executable(program, &paths, &env, &loaded, &policy);
+                    if starts {
+                        passed &= check_dns(&mut loaded, &paths);
+                    } else {
+                        println!(
+                            "SKIP {DNS_LABEL}: the sandbox does not start; repair that first."
+                        );
+                    }
                 }
             }
         }
@@ -321,6 +491,38 @@ mod tests {
         assert!(configuration_remedy("untrusted profile path /example").contains("chmod go-w"));
         assert!(configuration_remedy("inheritance cycle").contains("extends chain"));
         assert!(policy_remedy("runtime.basic required").contains("runtime.basic = true"));
+    }
+
+    /// Only a resolver error is a failure; an unusable probe tool proves nothing.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn lookup_probe_distinguishes_failures_from_unusable_tools() {
+        let broken = if cfg!(target_os = "macos") {
+            "nc: getaddrinfo: nodename nor servname provided, or not known"
+        } else {
+            "/usr/bin/cat: /etc/resolv.conf: Permission denied"
+        };
+        assert!(matches!(
+            interpret_lookup(false, broken),
+            Lookup::Broken(message) if message.contains(broken)
+        ));
+        assert!(matches!(interpret_lookup(true, ""), Lookup::Works(_)));
+        let refused =
+            "nc: connectx to lilbox-probe.localhost port 9 (tcp) failed: Connection refused";
+        assert_eq!(
+            matches!(interpret_lookup(false, refused), Lookup::Works(_)),
+            cfg!(target_os = "macos")
+        );
+        for unusable in [
+            "",
+            "dyld: Library not loaded",
+            "bwrap: execvp: No such file",
+        ] {
+            assert!(matches!(
+                interpret_lookup(false, unusable),
+                Lookup::Unknown(_)
+            ));
+        }
     }
 
     /// The child PATH is authoritative and non-executable files must not be selected.
