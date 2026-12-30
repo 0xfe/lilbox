@@ -343,8 +343,11 @@ Control characters are rejected. Denies win over ordinary grants; only a qualify
 override makes an exception.
 
 Resolution is a launch-time snapshot. It does not eliminate pre-existing hard-link
-aliases or races caused by an unsandboxed process changing the filesystem. Ordinary
-grants also follow links that a sandboxed program left for the next launch. See
+aliases or races caused by an unsandboxed process changing the filesystem.
+
+Ordinary grants follow links that exist at launch. Seatbelt therefore stops programs
+from planting one for the next launch: no symlink may be created at a granted path or
+its ancestors, and granted directories cannot be renamed. One exception remains; see
 [symlinks in granted directories](security.md#symlinks-in-granted-directories).
 
 ## Seatbelt backend and runtime

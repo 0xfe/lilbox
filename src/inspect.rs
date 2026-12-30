@@ -20,7 +20,7 @@ use std::{
 
 /// Socket that macOS name lookup uses. The Seatbelt backend keeps it open in online
 /// profiles when `service_ipc` is false, so queries must not report it as blocked.
-pub const MACOS_RESOLVER_SOCKET: &str = "/private/var/run/mDNSResponder";
+pub use crate::backend::seatbelt::RESOLVER_SOCKET as MACOS_RESOLVER_SOCKET;
 
 /// Supported policy questions; path writes mean content writes or ordinary creation.
 #[derive(Clone, Copy, Debug, ValueEnum)]

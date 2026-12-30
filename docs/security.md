@@ -94,8 +94,8 @@ See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
 ### Run the pi coding agent
 
 The shipped `pi` profile keeps pi's own code, extensions, and settings read-only.
-On macOS, [replaced symlinks](#symlinks-in-granted-directories) can defeat this at the
-next launch.
+On macOS, [one symlink exception](#symlinks-in-granted-directories) can still defeat
+this at the next launch.
 Commands that pi runs can still read its provider keys. On macOS they can also read
 its saved logins. See [the pi profile](profiles.md#the-pi-profile).
 
@@ -179,12 +179,15 @@ Grants are resolved once, at launch, and ordinary grants follow symlinks:
 2. A sandboxed program replaces `~/cache` with a link to `~/Documents`.
 3. The **next** launch follows the link and grants writing to `~/Documents`.
 
-| Platform | What a program can replace |
-| --- | --- |
-| macOS | Any path in `allow_write`, including the granted directory itself. |
-| Linux | A granted path that was absent at startup, if its parent is writable. Existing grants are mount points and cannot be replaced. |
+lilbox prevents step 2, with one exception on each platform:
 
-- The current run gains nothing. Only later launches are affected.
+| Platform | Protection | Exception |
+| --- | --- | --- |
+| macOS | Programs cannot create a symlink at a granted path or its ancestors, or move a granted directory. | A granted **file** that already exists can still be swapped for a link with one system call, `renameatx_np(RENAME_SWAP)`. Files must stay replaceable so that programs can save them. |
+| Linux | Existing grants are mount points, which cannot be replaced. | A granted path that was absent at startup, if its parent is writable. |
+
+- Prefer granting existing directories to granting single files.
+- An exception gives the current run nothing. Only later launches are affected.
 - Denied paths stay denied, because denies apply to the link's target.
 - Overrides do not follow links out of their denied path.
 - Deny the paths that matter most, instead of only not granting them.
