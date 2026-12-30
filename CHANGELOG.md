@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.1 — 2026-12-30
 
 - Add `runtime.clipboard`, which opens or closes the desktop clipboard. It is on in
   `permissive`, as before, and now in `pi` on macOS, where copying failed with
