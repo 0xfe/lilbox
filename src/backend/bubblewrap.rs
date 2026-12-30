@@ -1,5 +1,6 @@
 //! Linux namespace and mount planning for bubblewrap, backed by a seccomp filter.
-//! Missing denies are ignored at startup; existing exclusions are masked last.
+//! Missing denies are ignored at startup. Ordinary grants are mounted first, then
+//! existing exclusions and the overrides inside them, parents before children.
 
 use super::{Backend, SandboxCommand};
 use crate::{
@@ -25,11 +26,6 @@ pub struct Bubblewrap;
 /// Fixed launcher location; do not resolve the enforcement tool through child PATH.
 pub const EXECUTABLE: &str = "/usr/bin/bwrap";
 
-/// Collapse lexical aliases to mount targets, including nonexistent descendants.
-fn canonical(paths: &BTreeSet<PathBuf>) -> Result<BTreeSet<PathBuf>> {
-    paths.iter().map(|p| canonicalize_future(p)).collect()
-}
-
 /// Test subtree membership by path components, not by a string prefix.
 fn covered(path: &Path, roots: &BTreeSet<PathBuf>) -> bool {
     roots.iter().any(|root| path.starts_with(root))
@@ -48,28 +44,44 @@ struct Mounts {
     read: BTreeSet<PathBuf>,
     /// Host subtrees eligible for writable binds before exclusions are applied.
     write: BTreeSet<PathBuf>,
-    /// Paths masked last; descendants inherit the same exclusion.
+    /// Excluded paths. Only overrides can expose anything at or below them.
     deny: BTreeSet<PathBuf>,
 }
 
 impl Mounts {
-    /// Resolve mount targets and omit absent denies without modifying their parents.
+    /// Select rule targets; absent denies were already dropped from the policy.
     fn new(policy: &Policy) -> Result<Self> {
+        // Overrides also act as ordinary grants wherever no deny applies, which
+        // happens when a child profile disables credential protection.
+        let targets = |access: &[Access]| -> BTreeSet<PathBuf> {
+            policy
+                .rules
+                .iter()
+                .filter(|rule| match rule.effect {
+                    Effect::Allow(given) | Effect::Override(given) => access.contains(&given),
+                    Effect::Deny => false,
+                })
+                .filter(|rule| !rule.escapes(&policy.rules))
+                .map(|rule| rule.resolved.clone())
+                .collect()
+        };
         let mut deny = BTreeSet::new();
-        for path in canonical(&policy.paths(Effect::Deny))? {
-            if path == Path::new("/") {
+        for rule in policy.denies() {
+            if rule.resolved == Path::new("/") {
                 bail!("bubblewrap cannot deny the filesystem root");
             }
-            if path.try_exists()? {
-                deny.insert(path);
+            if rule.resolved.try_exists()? {
+                deny.insert(rule.resolved.clone());
             }
         }
-        let mut write = canonical(&policy.paths(Effect::Allow(Access::Write)))?;
+        let mut write = targets(&[Access::Write]);
         if let Some(path) = &policy.temporary_tmpfs {
             write.remove(&canonicalize_future(path)?);
         }
         Ok(Self {
-            read: canonical(&policy.paths(Effect::Allow(Access::Read)))?,
+            // A socket is only reachable if its path is mounted, and a mounted
+            // path is readable, so socket overrides are read grants here.
+            read: targets(&[Access::Read, Access::Socket]),
             write,
             deny,
         })
@@ -109,6 +121,147 @@ fn bind(args: &mut Vec<OsString>, path: &Path, write: bool) {
     args.push(path.into());
 }
 
+/// Refuse a socket override that the seccomp filter would silently defeat.
+fn check_sockets(policy: &Policy) -> Result<()> {
+    if policy.service_ipc {
+        return Ok(());
+    }
+    // Without service IPC, seccomp blocks AF_UNIX itself. BPF cannot read the
+    // pathname passed to connect, so a single socket cannot be excepted.
+    for rule in policy.overrides() {
+        if policy.region(&rule.resolved).socket {
+            bail!(
+                "{} {}: Linux cannot open one Unix socket while runtime.service_ipc = false; set runtime.service_ipc = true, or remove this override",
+                rule.field,
+                rule.written.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// How one excluded or reopened path is presented inside the sandbox.
+enum Cover {
+    /// Host path mounted again because an override won.
+    Reopened,
+    /// Hidden behind an empty mount; true for a directory.
+    Masked(bool),
+    /// Hidden already, by a parent mask or because nothing exposes it.
+    Hidden,
+}
+
+/// Mount exclusions and the overrides inside them, parents before children, so
+/// that each mount replaces exactly the part of its parent that it covers.
+fn cover_denied(
+    args: &mut Vec<OsString>,
+    policy: &Policy,
+    mounts: &Mounts,
+    mut empty_fd: impl FnMut() -> Result<String>,
+) -> Result<()> {
+    // An override's own path may sit below a deny without being a deny itself.
+    // Pin reopened ancestors of deeper denies too, or renaming one would move a
+    // denied child out from under its mask.
+    let mut points: BTreeSet<PathBuf> = mounts.deny.clone();
+    points.extend(mounts.read.union(&mounts.write).cloned());
+    for deny in &mounts.deny {
+        points.extend(deny.ancestors().skip(1).map(Path::to_path_buf));
+    }
+    points.retain(|path| covered(path, &mounts.deny));
+
+    // Decide which points an override exposes before emitting anything, because
+    // a mask's permissions depend on whether something is mounted inside it.
+    let mut reopened = BTreeSet::new();
+    for path in &points {
+        let region = policy.region(path);
+        if (region.read || region.write || region.socket) && path.try_exists()? {
+            reopened.insert(path.clone());
+        }
+    }
+    let mut done: Vec<(PathBuf, Cover)> = Vec::new();
+    for path in ordered(&points) {
+        // Something is mounted below this path, so it must exist in the sandbox.
+        let passable = reopened.iter().any(|child| child.starts_with(path));
+        if reopened.contains(path) {
+            bind(args, path, policy.region(path).write);
+            done.push((path.clone(), Cover::Reopened));
+            continue;
+        }
+        // Points are parent-first, so the last covering entry is the nearest.
+        let exposed = match done.iter().rev().find(|(p, _)| path.starts_with(p)) {
+            Some((_, Cover::Reopened)) => true,
+            Some(_) => false,
+            None => {
+                // A closed profile may not mount this path at all. Mask it anyway
+                // when passable; bubblewrap would otherwise create a listable one.
+                passable
+                    || mounts.visible(policy, path)
+                    || policy
+                        .temporary_tmpfs
+                        .as_ref()
+                        .is_some_and(|scratch| path.starts_with(scratch))
+            }
+        };
+        if !exposed {
+            done.push((path.clone(), Cover::Hidden));
+        } else if path.is_dir() {
+            // Search permission alone lets programs reach a reopened child by
+            // name without listing what else the directory contained.
+            args.extend([
+                "--perms".into(),
+                if passable { "111" } else { "000" }.into(),
+                "--tmpfs".into(),
+                path.into(),
+            ]);
+            done.push((path.clone(), Cover::Masked(true)));
+        } else {
+            args.extend([
+                "--perms".into(),
+                "000".into(),
+                "--ro-bind-data".into(),
+                empty_fd()?.into(),
+                path.into(),
+            ]);
+            done.push((path.clone(), Cover::Masked(false)));
+        }
+    }
+    link_overrides(args, policy, &reopened, &done)?;
+    // Mount points inside a mask had to be created first; now freeze the masks.
+    // Remounting affects only the mask, not the writable binds inside it.
+    for (path, cover) in &done {
+        if matches!(cover, Cover::Masked(true)) {
+            args.extend(["--remount-ro".into(), path.into()]);
+        }
+    }
+    Ok(())
+}
+
+/// Recreate symlinks that an override's written path passes through inside a mask;
+/// otherwise the reopened path would only be reachable by its resolved name.
+fn link_overrides(
+    args: &mut Vec<OsString>,
+    policy: &Policy,
+    reopened: &BTreeSet<PathBuf>,
+    done: &[(PathBuf, Cover)],
+) -> Result<()> {
+    let mut links = BTreeSet::new();
+    for rule in policy.overrides() {
+        if reopened.contains(&rule.resolved) {
+            links.extend(rule.written.ancestors().map(Path::to_path_buf));
+        }
+    }
+    for link in ordered(&links) {
+        let nearest = done.iter().rev().find(|(p, _)| link.starts_with(p));
+        if matches!(nearest, Some((_, Cover::Masked(true))))
+            && fs::symlink_metadata(link).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            args.push("--symlink".into());
+            args.push(fs::read_link(link)?.into());
+            args.push(link.into());
+        }
+    }
+    Ok(())
+}
+
 /// Build the ordered launcher arguments shared by inspection and execution.
 /// Descriptor suppliers allow rendering placeholders without allocating memfds.
 fn arguments(
@@ -127,6 +280,7 @@ fn arguments(
             "runtime.keychain=false is macOS-only; Linux service IPC is controlled by runtime.service_ipc"
         );
     }
+    check_sockets(policy)?;
     let mounts = Mounts::new(policy)?;
     // These trees must never expose host processes, devices, or kernel controls.
     for grant in mounts.read.iter().chain(&mounts.write).chain(&mounts.deny) {
@@ -165,9 +319,10 @@ fn arguments(
         // independent trees could expose a denied descendant via the other one.
         let mut links = BTreeSet::new();
         let mut pending: Vec<_> = policy
-            .paths(Effect::Allow(Access::Read))
-            .into_iter()
-            .chain(policy.paths(Effect::Allow(Access::Write)))
+            .rules
+            .iter()
+            .filter(|rule| rule.effect != Effect::Deny && !rule.escapes(&policy.rules))
+            .flat_map(|rule| rule.paths().map(Clone::clone))
             .collect();
         while let Some(path) = pending.pop() {
             for prefix in path.ancestors() {
@@ -241,39 +396,7 @@ fn arguments(
         ]
         .map(Into::into),
     );
-    // Denies are last, and descendants of a denied root need no further mounts.
-    let mut masked = BTreeSet::new();
-    for deny in ordered(&mounts.deny) {
-        if covered(deny, &masked)
-            || !deny.try_exists()?
-            || !(mounts.visible(policy, deny)
-                || policy
-                    .temporary_tmpfs
-                    .as_ref()
-                    .is_some_and(|path| deny.starts_with(path)))
-        {
-            continue;
-        }
-        if deny.is_dir() {
-            args.extend([
-                "--perms".into(),
-                "000".into(),
-                "--tmpfs".into(),
-                deny.into(),
-                "--remount-ro".into(),
-                deny.into(),
-            ]);
-        } else {
-            args.extend([
-                "--perms".into(),
-                "000".into(),
-                "--ro-bind-data".into(),
-                empty_fd()?.into(),
-                deny.into(),
-            ]);
-        }
-        masked.insert(deny.clone());
-    }
+    cover_denied(&mut args, policy, &mounts, &mut empty_fd)?;
     if policy.mode == Mode::Closed {
         args.extend(["--remount-ro".into(), "/".into()]);
     }

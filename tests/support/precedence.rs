@@ -338,3 +338,166 @@ fn overrides_never_reopen_configuration() {
     assert!(!read("k/real.toml"));
     assert!(!read("c/p.toml"));
 }
+
+/// Reopening one child must not reveal, or let programs alter, anything beside it.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn reopened_children_do_not_expose_or_unprotect_their_surroundings() {
+    let tree = Tree::new();
+    fs::create_dir(tree.home.join("r/a/b/keep")).unwrap();
+    fs::write(tree.home.join("r/a/b/keep/secret"), "secret").unwrap();
+    for mode in ["mode = \"open\"", "extends = \"isolated\""] {
+        // ~/r/a is denied, ~/r/a/b is writable again, and a child inside it is not.
+        tree.profile(
+            "base",
+            &format!("version = 1\n{mode}\n[filesystem]\ndeny = [\"~/r/a\"]"),
+        );
+        tree.profile(
+            "p",
+            "version = 1\nextends = \"base\"\n[filesystem]\ndeny = [\"~/r/a/b/keep/secret\"]\n[filesystem.override]\nallow_write = [\"~/r/a/b\"]",
+        );
+        let shell = |script: &str| tree.run("p", &["/bin/sh", "-c", script]);
+        let output = shell("echo changed > ~/r/a/b/new && cat ~/r/a/b/new");
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert_eq!(
+            fs::read_to_string(tree.home.join("r/a/b/new")).unwrap(),
+            "changed\n"
+        );
+        for script in [
+            "ls ~/r/a",
+            "cat ~/r/a/f",
+            "cat ~/r/a/a/f",
+            "cat ~/r/a/b/keep/secret",
+            // Creating or changing entries in the denied parent.
+            "echo x > ~/r/a/planted",
+            "mkdir ~/r/a/planted",
+            "chmod 755 ~/r/a && ls ~/r/a",
+            "rm -rf ~/r/a/a && ! test -e ~/r/a/a && ls ~/r/a",
+            // Moving any ancestor would expose the denied file under a new name.
+            "mv ~/r/a/b/keep ~/r/a/b/moved",
+            "mv ~/r/a/b ~/r/a/moved",
+            "mv ~/r/a ~/r/moved",
+            "mv ~/r ~/moved",
+            // A new hard link would be an unprotected alias.
+            "ln ~/r/a/b/keep/secret ~/r/a/b/alias && cat ~/r/a/b/alias",
+        ] {
+            let output = shell(script);
+            assert!(!output.status.success(), "{mode}: {script}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!error.contains("bwrap:"), "sandbox setup failed: {error}");
+        }
+        assert_eq!(
+            fs::read_to_string(tree.home.join("r/a/b/keep/secret")).unwrap(),
+            "secret"
+        );
+        assert!(tree.home.join("r/a/a/f").exists() && !tree.home.join("r/a/planted").exists());
+    }
+}
+
+/// The motivating case: Docker works again without giving up credential protection.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn one_docker_socket_can_be_reopened_under_the_shipped_permissive_profile() {
+    let mut tree = Tree::new();
+    let run = tree.home.join(".docker/run");
+    tree.populate(&run);
+    fs::write(tree.home.join(".docker/config.json"), "credential").unwrap();
+    let other = UnixListener::bind(run.join("other")).unwrap();
+    other.set_nonblocking(true).unwrap();
+    tree.listeners.push(other);
+    fs::create_dir(tree.home.join(".ssh")).unwrap();
+    fs::write(tree.home.join(".ssh/key"), "credential").unwrap();
+    tree.profile(
+        "docker",
+        "version = 1\nextends = \"permissive\"\n[filesystem.override]\nallow_sockets = [\"~/.docker/run/s\"]",
+    );
+    let connect = "socket(my $s, PF_UNIX, SOCK_STREAM, 0); connect($s, sockaddr_un($ARGV[0])) or die \"$!\\n\"";
+    let connects = |profile: &str, name: &str| {
+        let path = run.join(name);
+        let args = [
+            "/usr/bin/perl",
+            "-MSocket",
+            "-e",
+            connect,
+            path.to_str().unwrap(),
+        ];
+        tree.run(profile, &args).status.success()
+    };
+    assert!(connects("docker", "s"));
+    assert!(!connects("docker", "other"));
+    assert!(!connects("permissive", "s"));
+    for name in [".docker/config.json", ".ssh/key"] {
+        let path = tree.home.join(name);
+        let output = tree.run("docker", &["/bin/cat", path.to_str().unwrap()]);
+        assert!(!output.status.success(), "{name}: {output:?}");
+    }
+    // With service IPC off, macOS opens just this socket; Linux cannot, and says so.
+    tree.profile(
+        "closed",
+        "version = 1\nextends = \"default\"\n[filesystem.override]\nallow_sockets = [\"~/.docker/run/s\"]",
+    );
+    if cfg!(target_os = "linux") {
+        let output = tree.run("closed", &["/bin/echo", "launched"]);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("cannot open one Unix socket"), "{error}");
+        assert!(output.stdout.is_empty());
+    } else {
+        assert!(connects("closed", "s"));
+        assert!(!connects("closed", "other"));
+    }
+}
+
+/// An override still works when its written path goes through a link inside the deny.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn overrides_follow_links_that_stay_inside_the_denied_path() {
+    let tree = Tree::new();
+    symlink("b", tree.home.join("r/a/current")).unwrap();
+    for mode in [
+        "mode = \"open\"",
+        "extends = \"isolated\"\nnetwork = \"allow\"",
+    ] {
+        tree.profile(
+            "p",
+            &format!(
+                "version = 1\n{mode}\n[filesystem]\ndeny = [\"~/r/a\"]\n[filesystem.override]\nallow_read = [\"~/r/a/current/a\"]"
+            ),
+        );
+        let flags = tree.probe("p", &["r/a/current/a", "r/a/b/a", "r/a/current", "r/a/b"]);
+        assert_eq!(
+            flags.iter().map(|f| &f[..2]).collect::<Vec<_>>(),
+            ["10", "10", "00", "00"],
+            "{mode}"
+        );
+    }
+}
+
+/// A granted directory must keep its identity, or a program could swap it for a
+/// link and have the next launch grant the link's target.
+#[test]
+#[ignore = "requires the native host sandbox; run just test-sandbox"]
+fn granted_directories_cannot_be_replaced_by_links() {
+    let tree = Tree::new();
+    fs::create_dir_all(tree.home.join("state/cache")).unwrap();
+    fs::create_dir(tree.home.join("startup")).unwrap();
+    tree.profile(
+        "p",
+        "version = 1\nextends = \"isolated\"\n[filesystem]\nallow_write = [\"~/state/cache\"]",
+    );
+    for script in [
+        "rmdir ~/state/cache && ln -s ~/startup ~/state/cache",
+        "mv ~/state/cache ~/state/old && ln -s ~/startup ~/state/cache",
+        "mv ~/state/cache \"$TMPDIR/old\" && ln -s ~/startup ~/state/cache",
+    ] {
+        let output = tree.run("p", &["/bin/sh", "-c", script]);
+        assert!(!output.status.success(), "{script}: {output:?}");
+        assert!(!tree.home.join("state/cache").is_symlink(), "{script}");
+    }
+    // Everything inside stays fully usable, including emptying the directory.
+    let script = "cd ~/state/cache && mkdir a && echo 1 > a/f && mv a b && rm -r b && ls -A";
+    let output = tree.run("p", &["/bin/sh", "-ec", script]);
+    assert!(
+        output.status.success() && output.stdout.is_empty(),
+        "{output:?}"
+    );
+}

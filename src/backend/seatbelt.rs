@@ -8,7 +8,12 @@ use crate::{
     rules::{Effect, Region},
 };
 use anyhow::{Context, Result, bail};
-use std::{collections::BTreeSet, fmt::Write, path::Path, process::Command};
+use std::{
+    collections::BTreeSet,
+    fmt::Write,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 /// Stateless renderer for macOS's sandbox profile language (SBPL).
 pub struct Seatbelt;
@@ -69,6 +74,30 @@ fn region(output: &mut String, region: &Region) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// List paths that must not be renamed or removed, only modified inside.
+fn pinned(policy: &Policy) -> BTreeSet<PathBuf> {
+    let mut pins = BTreeSet::new();
+    for rule in &policy.rules {
+        for path in rule.paths() {
+            // Otherwise an agent could rename an allowed ancestor and access a
+            // denied child under its new name. Protect the entire ancestor chain.
+            // Grants need the same: see below.
+            let is_deny = rule.effect == Effect::Deny;
+            if is_deny || path.is_dir() {
+                pins.extend(path.ancestors().skip(1).map(Path::to_path_buf));
+            }
+            // An agent could also replace a granted directory with a symlink, and
+            // the next launch would grant the link's target. Files stay
+            // replaceable, because programs save them by renaming a new copy.
+            if !is_deny && path.is_dir() {
+                pins.insert(path.clone());
+            }
+        }
+    }
+    pins.retain(|path| path.parent().is_some());
+    pins
 }
 
 /// Grant a subtree plus the ancestor metadata needed to traverse to that subtree.
@@ -140,19 +169,11 @@ impl Backend for Seatbelt {
         for area in &regions {
             region(&mut output, area)?;
         }
-        // Otherwise an agent could rename an allowed ancestor and access a
-        // denied child under its new name. Protect the entire ancestor chain.
-        let denied = policy.paths(Effect::Deny);
-        let ancestors: BTreeSet<_> = denied
-            .iter()
-            .flat_map(|path| path.ancestors().skip(1))
-            .filter(|path| path.parent().is_some())
-            .collect();
-        for path in ancestors {
+        for path in pinned(policy) {
             writeln!(
                 output,
                 "(deny file-write-unlink (literal {}))",
-                quote(path)?
+                quote(&path)?
             )?;
         }
         // Online profiles must retain native certificate discovery. These
