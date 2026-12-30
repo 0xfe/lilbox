@@ -25,7 +25,11 @@ fn doctor_checks_host_and_reports_executable_and_trust_failures() {
     let text = String::from_utf8_lossy(&result.stdout);
     assert!(text.contains("PASS sandbox startup") && text.contains("PASS executable discovery"));
     // The embedded default is online, so the lookup check runs without being asked.
-    assert!(text.contains("PASS DNS"), "{text}");
+    // Hosts that cannot answer the test name skip it; the next test covers both cases.
+    assert!(
+        text.contains("PASS DNS") || text.contains("SKIP DNS"),
+        "{text}"
+    );
     assert_eq!(
         fs::read_dir(root.path()).unwrap().count(),
         0,
@@ -76,10 +80,14 @@ fn doctor_checks_name_lookup_inside_the_selected_profile() {
     } else {
         "/etc/resolv.conf"
     };
+    // macOS 15 does not resolve the test name at all, which must not look like a fault.
+    let answered = !cfg!(target_os = "macos")
+        || std::net::ToSocketAddrs::to_socket_addrs(&("lilbox-probe.localhost", 9)).is_ok();
+    let works = if answered { "PASS DNS" } else { "SKIP DNS" };
     let blocked = format!("[filesystem]\ndeny = [\"{resolver}\"]");
     for (name, body, succeeds, expected) in [
-        ("online", "extends = \"default\"", true, "PASS DNS"),
-        ("open", "mode = \"open\"", true, "PASS DNS"),
+        ("online", "extends = \"default\"", true, works),
+        ("open", "mode = \"open\"", true, works),
         ("offline", "extends = \"isolated\"", true, "is offline"),
         (
             "blocked",

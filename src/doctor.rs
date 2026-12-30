@@ -25,12 +25,20 @@ const DNS_LABEL: &str = if cfg!(target_os = "macos") {
 };
 
 /// Fixed OS tool that exercises name lookup inside the selected profile.
-/// macOS: mDNSResponder answers this name itself, so nothing leaves the host. Only the
-/// plain name works everywhere: macOS 15 does not resolve names below `.localhost`. nc
-/// uses the system resolver; dig and host do not, and curl special-cases localhost.
+/// macOS: recent versions of mDNSResponder answer this name themselves; macOS 15 does
+/// not, see `host_answers`. Plain `localhost` would come from /etc/hosts and prove
+/// nothing. nc uses the system resolver; dig and host do not.
 /// Linux: only read the resolver configuration.
 const DNS_PROBE: &[&str] = if cfg!(target_os = "macos") {
-    &["/usr/bin/nc", "-v", "-z", "-G", "1", "localhost", "9"]
+    &[
+        "/usr/bin/nc",
+        "-v",
+        "-z",
+        "-G",
+        "1",
+        "lilbox-probe.localhost",
+        "9",
+    ]
 } else {
     &["/usr/bin/cat", "/etc/resolv.conf"]
 };
@@ -165,7 +173,8 @@ fn interpret_lookup(success: bool, log: &str) -> Lookup {
         // Reaching the connection attempt, even a refused one, means the name resolved.
         if success || log.contains("connectx to") {
             return Lookup::Works(
-                "localhost resolved inside the selected profile (answered on this host)".into(),
+                "lilbox-probe.localhost resolved inside the selected profile (answered on this host)"
+                    .into(),
             );
         } else if log.contains("getaddrinfo") {
             return Lookup::Broken(format!("name lookup failed: {detail}"));
@@ -232,11 +241,26 @@ fn dns_probe(loaded: &mut config::LoadedProfile, paths: &ContextPaths) -> Result
     // Name the responsible rule when the static policy already explains the failure.
     let (capability, path) = dns_dependency();
     let answer = inspect::cani(loaded, &policy, paths, capability, Some(path))?;
-    Ok(Lookup::Broken(if answer.allowed == Some(false) {
-        format!("{message}; {path}: {}", answer.reason)
-    } else {
-        message
-    }))
+    if answer.allowed == Some(false) {
+        return Ok(Lookup::Broken(format!(
+            "{message}; {path}: {}",
+            answer.reason
+        )));
+    }
+    // Do not blame the profile for a name that this host never resolves. This runs
+    // last, because the lookup may start threads and later launches must not see any.
+    if cfg!(target_os = "macos") && !host_answers() {
+        return Ok(Lookup::Unknown(
+            "this macOS version does not resolve the local test name, even outside the sandbox; no rule blocks the system resolver".into(),
+        ));
+    }
+    Ok(Lookup::Broken(message))
+}
+
+/// Whether the macOS test name resolves without a sandbox.
+fn host_answers() -> bool {
+    use std::net::ToSocketAddrs;
+    ("lilbox-probe.localhost", 9).to_socket_addrs().is_ok()
 }
 
 /// The one path that name lookup needs, as a query for `inspect::cani`.
@@ -381,9 +405,7 @@ pub fn run(
     allow_shared: bool,
     program: Option<&OsStr>,
 ) -> Result<bool> {
-    println!(
-        "lilbox doctor (probes run only fixed OS tools, never your program; no internet request)"
-    );
+    println!("lilbox doctor (probes run only fixed OS tools, never your program)");
     let launcher = if cfg!(target_os = "macos") {
         "/usr/bin/sandbox-exec"
     } else {
@@ -506,7 +528,8 @@ mod tests {
             Lookup::Broken(message) if message.contains(broken)
         ));
         assert!(matches!(interpret_lookup(true, ""), Lookup::Works(_)));
-        let refused = "nc: connectx to localhost port 9 (tcp) failed: Connection refused";
+        let refused =
+            "nc: connectx to lilbox-probe.localhost port 9 (tcp) failed: Connection refused";
         assert_eq!(
             matches!(interpret_lookup(false, refused), Lookup::Works(_)),
             cfg!(target_os = "macos")
