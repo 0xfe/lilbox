@@ -329,6 +329,14 @@ pub fn analyze_with_options(
                     format!("sandbox launcher {launcher} is missing"),
                 );
             }
+            #[cfg(target_os = "linux")]
+            {
+                let links = policy.replaceable_links();
+                if !links.is_empty() {
+                    let message = crate::display::replaceable_links(&links);
+                    report.add(Severity::Warning, &name, message);
+                }
+            }
             if !policy.ignored_denies.is_empty() {
                 report.add(
                     Severity::Warning,
@@ -465,7 +473,7 @@ fn check_overrides(
             // An absent deny is ignored too, and then there is nothing to reopen.
             let own = aliases(rule);
             let outcome = if policy.denies().any(|deny| deny.matches(&own)) {
-                "so Linux cannot reopen it and it stays denied in this run. Create it before launching"
+                "so Linux cannot reopen it separately: the access of its nearest existing parent applies in this run. Create it before launching"
             } else {
                 "and neither does the denied path, so both rules are ignored in this run"
             };
@@ -506,7 +514,7 @@ fn check_overrides(
 fn inactive(loaded: &config::LoadedProfile, policy: &Policy, rule: &Rule) -> Option<String> {
     if rule.escapes(&policy.rules) {
         return Some(format!(
-            "a symlink moves it out of the denied path it is written in, to {}. Nothing is reopened; review who created the link",
+            "a symlink below the denied path redirects it to {}. Nothing is reopened; review who created the link",
             rule.resolved.display()
         ));
     }

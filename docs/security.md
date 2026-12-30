@@ -94,8 +94,8 @@ See [Unix sockets and Docker](profiles.md#unix-sockets-and-docker).
 ### Run the pi coding agent
 
 The shipped `pi` profile keeps pi's own code, extensions, and settings read-only.
-On macOS, [one symlink exception](#symlinks-in-granted-directories) can still defeat
-this at the next launch.
+On macOS, [the remaining symlink gaps](#symlinks-in-granted-directories) can still
+defeat this at the next launch.
 Commands that pi runs can still read its provider keys. On macOS they can also read
 its saved logins. See [the pi profile](profiles.md#the-pi-profile).
 
@@ -179,20 +179,37 @@ Grants are resolved once, at launch, and ordinary grants follow symlinks:
 2. A sandboxed program replaces `~/cache` with a link to `~/Documents`.
 3. The **next** launch follows the link and grants writing to `~/Documents`.
 
-lilbox prevents step 2, with one exception on each platform:
+lilbox prevents step 2 for directories that exist at launch. Their ancestors cannot be
+renamed either. These gaps remain:
 
-| Platform | Protection | Exception |
-| --- | --- | --- |
-| macOS | Programs cannot create a symlink at a granted path or its ancestors, or move a granted directory. | A granted **file** that already exists can still be swapped for a link with one system call, `renameatx_np(RENAME_SWAP)`. Files must stay replaceable so that programs can save them. |
-| Linux | Existing grants are mount points, which cannot be replaced. | A granted path that was absent at startup, if its parent is writable. |
+| Platform | What a program can still replace with a link |
+| --- | --- |
+| macOS | A granted **file**, or a granted path that was **absent** at launch. Ordinary ways to create a link there are refused, but the system call `renameatx_np(RENAME_SWAP)` is not. |
+| Linux | A granted path that was absent at launch, if its parent is writable. |
+| Both | A link that the written path of a grant passes through, if its directory is writable. On macOS, this applies only to links further along a chain of links. |
 
+- Create granted directories before the first launch, and write their real paths.
 - Prefer granting existing directories to granting single files.
-- An exception gives the current run nothing. Only later launches are affected.
+- A gap gives the current run nothing. Only later launches are affected.
 - Denied paths stay denied, because denies apply to the link's target.
-- Overrides do not follow links out of their denied path.
+- An override that a link redirects has no effect.
 - Deny the paths that matter most, instead of only not granting them.
 - After running untrusted code, check the resolved paths with
   `lilbox profile show --all`.
+
+### Symlinks to protected paths on Linux
+
+A mount cannot cover a symlink. If `~/.ssh` links to `~/dotfiles/ssh`:
+
+- The target is protected in the current run, under both names.
+- A program that may write in your home, as in `permissive`, can delete the link. Later
+  launches then no longer protect `~/dotfiles/ssh`.
+- The same applies to a linked `~/.config/lilbox`. A program could then supply its own
+  configuration for the next launch.
+
+lilbox warns at launch and in `check`. Use real directories, or also list the targets in
+`filesystem.deny`. Never use a linked configuration directory with such a profile.
+macOS protects the links themselves.
 
 Review narrow grants with `lilbox check` and `policy`. See the
 [profile reference](profiles.md) for effective permissions and the

@@ -299,16 +299,22 @@ from the same or a later layer. Every other deny beats every grant. See the
 - Configuration rules are **locked**: no override beats them.
 - An exact tie in one layer is an error, so list order never matters.
 
-**Symlink safeguard.** An override must be inside the denied path twice:
+**Symlink safeguard.** Following symlinks must not change where an override lies below
+its deny. For example, with `deny = ["~/.ssh"]` and `~/.ssh` linked to `~/dot/ssh`:
 
-| Spelling | Must be inside |
-| --- | --- |
-| As written, before following symlinks. | The deny as written. |
-| Resolved. | The resolved deny. |
+| Override | Resolves to | Result |
+| --- | --- | --- |
+| `~/.ssh/known_hosts` | `~/dot/ssh/known_hosts` | Applies. Only the denied path is a link. |
+| `~/.ssh/known_hosts` | `~/dot/ssh/id_ed25519` | Inert. A link below the deny redirected it. |
+| `~/.ssh/known_hosts` | `~/Documents/x` | Inert. |
 
-- Checking only the resolved path would let a sandboxed program swap a reopened
-  directory for a link to `~/.ssh`. The next launch would then reopen `~/.ssh`.
-- An override that a link moves out of its denied path is inert. It grants nothing.
+- Otherwise a sandboxed program could swap a reopened path for a link, and the next
+  launch would reopen the link's target.
+- An inert override grants nothing.
+
+**Letter case.** On macOS, denies match without regard to case, because `~/Vault` and
+`~/vault` may later name the same directory. Existing paths already use their real case.
+Different Unicode forms of a path that does not exist yet are not matched.
 
 **Regions.** `Policy::regions` compiles the rules for enforcement:
 
@@ -335,8 +341,12 @@ On macOS:
   checks connecting to a named socket as a network operation, not a file operation.
 - A socket override therefore grants `network-outbound` and path metadata, but no
   file reads.
-- Ancestors of denied paths also deny `file-write-unlink`, preventing a parent
-  rename/removal from exposing a denied descendant under a new name.
+- Ancestors of every rule's path also deny `file-write-unlink`. Renaming one could
+  expose a denied descendant under a new name, or put a prepared tree in its place.
+- Denied regions deny `process-exec*`, because the kernel can run a program that the
+  sandbox may not read. Closed mode allows it only in readable regions.
+- Absent parents of lilbox's own configuration deny `file-write-create`. Otherwise a
+  program could install `.lilbox` with its own `profile.toml` for the next launch.
 
 Paths are rendered with Seatbelt string escaping for quotes and backslashes.
 Control characters are rejected. Denies win over ordinary grants; only a qualifying
@@ -347,7 +357,7 @@ aliases or races caused by an unsandboxed process changing the filesystem.
 
 Ordinary grants follow links that exist at launch. Seatbelt therefore stops programs
 from planting one for the next launch: no symlink may be created at a granted path or
-its ancestors, and granted directories cannot be renamed. One exception remains; see
+its ancestors, and granted directories cannot be renamed. Some gaps remain; see
 [symlinks in granted directories](security.md#symlinks-in-granted-directories).
 
 ## Seatbelt backend and runtime
@@ -427,7 +437,9 @@ Regions are applied parent-first, in one order with the grants:
 - An existing denied path becomes an inaccessible, read-only empty directory or file.
 - A path reopened by an override is mounted again on top of that mask.
 - A deny inside a reopened path is masked again.
-- An override whose target is absent at startup stays denied.
+- A rule whose path is absent at startup needs no mount: its nearest existing parent
+  decides. Mounting it would create a file on the host.
+- Existing ancestors of every rule's path are mounted too, so they cannot be renamed.
 - Visibility is the only control per path, so a socket override also makes the path
   readable. Seccomp cannot open one socket: an effective `allow_sockets` with
   `service_ipc=false` is refused at launch.

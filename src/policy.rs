@@ -134,6 +134,29 @@ impl Policy {
         Ok(())
     }
 
+    /// Find symlinks on the way to a denied path that a sandboxed program can
+    /// replace. A mount cannot cover a link, so Linux cannot protect it; once
+    /// replaced, the next launch would no longer know the deny's original target.
+    #[cfg(target_os = "linux")]
+    pub fn replaceable_links(&self) -> BTreeSet<PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        let writable = |directory: &Path| {
+            let Ok(directory) = fs::canonicalize(directory) else {
+                return false;
+            };
+            let Ok(text) = std::ffi::CString::new(directory.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // Both the policy and the user's own permissions must allow it.
+            self.region(&directory).write && unsafe { libc::access(text.as_ptr(), libc::W_OK) } == 0
+        };
+        self.denies()
+            .flat_map(|rule| rule.written.ancestors())
+            .filter(|path| path.is_symlink() && path.parent().is_some_and(writable))
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     /// Permanently deny one of lilbox's own configuration paths.
     pub fn protect(&mut self, path: &Path) -> Result<()> {
         self.rules.push(Rule {

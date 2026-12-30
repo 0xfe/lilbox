@@ -230,8 +230,9 @@ Limits:
 - Commands that pi runs can read every kept key. On macOS they can also read the
   logins saved in `~/.pi/agent/auth.json`. Networking is unrestricted.
 - Provider keys are listed by name. `*_API_KEY` would also pass unrelated keys.
-- **macOS:** a hostile program can swap `models-store.json` for a link to a read-only
-  path. The next launch then grants writing there. See
+- **macOS:** a hostile program can swap `models-store.json` or a `*.lock` path for a
+  link to a read-only path, such as pi's extensions. The next launch then grants
+  writing there. See
   [symlinks in granted directories](security.md#symlinks-in-granted-directories).
 - AWS, Cloudflare, and Google service-account credentials are not kept. They usually
   control a whole cloud account.
@@ -305,8 +306,8 @@ An override is also an ordinary grant: it opens the path in closed mode too.
 
 | Key in `[filesystem.override]` | Reopens |
 | --- | --- |
-| `allow_read` | Reading and executable mapping. |
-| `allow_write` | Reading, executable mapping, and modification. |
+| `allow_read` | Reading, running programs, and executable mapping. |
+| `allow_write` | Reading, running programs, executable mapping, and modification. |
 | `allow_sockets` | Connecting to a Unix socket, or to every socket in a directory. |
 
 #### Example: reopen one file
@@ -359,9 +360,10 @@ These are errors in `check` and at launch:
 - The path reaches a denied path only through a symlink. Write the denied path itself.
 - `allow_sockets` while the same or an earlier profile sets `network = "deny"`.
 
-An override never follows a symlink out of the denied path that it is written in.
-It then has no effect. Otherwise a sandboxed program could replace a reopened
-directory with a link, and the next launch would expose the link's target.
+An override has no effect if a symlink **below** the denied path redirects it. Write
+the real path instead. Otherwise a sandboxed program could replace a reopened path with
+a link, and the next launch would expose the link's target, such as a private key next
+to `known_hosts`. The denied path itself may be a link, for example `~/.ssh`.
 
 `lilbox check` reports overrides that have no effect. `profile show` lists overrides,
 and `profile cani` names the rule that decides a path.
@@ -372,7 +374,7 @@ and `profile cani` names the rule that decides a path.
 | --- | --- | --- |
 | `allow_sockets` grants | Connecting only, not reading files. | Connecting and reading: a socket is reachable exactly when its path is visible. |
 | With `service_ipc = false` | Works, and opens only the listed sockets. | Refused at launch. The syscall filter cannot open one socket. |
-| Target absent at startup | Works once it exists. | Stays denied for that run. |
+| Target absent at startup | Works once it exists. | Not applied for that run. The nearest existing parent decides. |
 | Socket recreated after launch | Works. | Not picked up. Override its directory instead. |
 
 On both platforms, a **later** profile's `service_ipc = false` or `network = "deny"`
@@ -416,12 +418,17 @@ Consequences of the built-in list, in every shipped profile:
 - `protect_credentials = false` also restores them, but drops the whole list. Prefer
   an override.
 
+Linux **abstract** sockets have no path, so no deny covers them. Only
+`service_ipc = false` or `network = "deny"` blocks them.
+
 With `service_ipc = true` on macOS, sockets outside denied paths are reachable even
 in directories that a closed profile does not grant.
 
 Configuration protection is independent of `protect_credentials`: the global
 config directory, loaded sources/targets, and `${CWD}/.lilbox/profile.toml` remain
 denied. `.lilbox/tmp` is intentionally writable when selected as scratch.
+On macOS, programs also cannot create an absent directory that would hold this
+configuration, such as `.lilbox`. Create it outside the sandbox.
 
 ## Linux bubblewrap permissions
 
