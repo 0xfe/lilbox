@@ -97,20 +97,6 @@ Do not skip failures or report blocked tests as successful enforcement.
   use `src/rules.rs`, so one mistake cannot hide in both places.
 - Keep it that way. Change the test only when the documented rule changes.
 
-### The pi profile
-
-- [tests/pi_profile.rs](../tests/pi_profile.rs) checks the shipped files without pi:
-  read-only startup files, writable state, and variable names.
-- Check it against real pi after changing the profile, or when pi changes its files.
-  Use a disposable home without real logins:
-
-```sh
-lilbox --config-dir EMPTY_DIR -p pi pi --version
-lilbox --config-dir EMPTY_DIR -p pi pi --offline --list-models
-```
-
-`--version` alone is not enough: pi takes its locks only in the second command.
-
 ## Diagnostic regression coverage
 
 | Suite | Checks |
@@ -278,12 +264,12 @@ python3 scripts/verify-archive.py dist/ARCHIVE.tar.gz
 
 The check uses disposable homes/configs and local downloads. It verifies checksums,
 contents, version flags, installed profile/guide bytes, and real sandbox launches
-under `default`, `isolated`, and `pi`.
+under `default` and `isolated`.
 
 Archives contain:
 
 - `lilbox`, `install.sh`, README, license, and changelog.
-- Both platforms' default/isolated/pi profiles and shared permissive profile.
+- Both platforms' default/isolated profiles and shared permissive profile.
 - `examples/` and `docs/`, including `LILBOX-AGENTS.md` installed as config `AGENTS.md`.
 
 | Packaging property | Behavior |
@@ -338,7 +324,7 @@ The installer copies configuration directly from the verified archive.
 | Declined prompt or no terminal | Preserve it; write inactive `NAME.toml.VERSION` or `AGENTS.md.VERSION`. |
 | Existing versioned alternative | Preserve it. |
 | `--overwrite-profiles` or approved prompt | Replace regular shipped files; reject symlinks and non-regular destinations. |
-| Custom named profile | Preserve it. A custom `pi.toml` counts as an existing shipped file. |
+| Custom named profile | Preserve it, including a previously installed `pi.toml`. |
 
 - New config directories use mode 0700; staged files use mode 0600.
 - New files use a hard link without clobbering; approved replacements use a rename.
@@ -359,7 +345,7 @@ The installer copies configuration directly from the verified archive.
 
 - Checksums, download failures, platform selection, upgrades, and partial failures.
 - Fresh configs, missing files, custom XDG paths, and private file permissions.
-- Pinned older releases that do not contain the `pi` profile.
+- Pinned older releases that included a `pi` profile.
 - Existing files/symlinks, versioned alternatives, overwrite flags, and both prompt responses.
 - Terminal colors and completion text.
 

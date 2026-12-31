@@ -181,12 +181,25 @@ impl Policy {
     /// Evaluate one access for a path given as all of its known spellings.
     pub fn verdict(&self, aliases: &BTreeSet<PathBuf>, access: Access) -> Verdict<'_> {
         let denies: Vec<_> = self.denies().filter(|r| r.matches(aliases)).collect();
+        // A tmpfs shadows ordinary grants on its host ancestors. At a selected
+        // entry the bind determines the maximum access, even under an open root.
+        let private = aliases
+            .iter()
+            .find_map(|p| self.view(p).map(|v| (v, v.entry(p))));
         // Specificity is only for explanation: any one winning grant is enough.
         let depth = |r: &&Rule| (r.resolved.components().count(), r.layer);
         let grant = self
             .rules
             .iter()
             .filter(|r| r.gives(access) && r.matches(aliases))
+            .filter(|r| {
+                private.is_none_or(|(_, entry)| {
+                    entry.is_some_and(|(path, mode)| {
+                        r.resolved.starts_with(path)
+                            && (access != Access::Write || *mode == Access::Write)
+                    })
+                })
+            })
             .filter(|r| denies.iter().all(|deny| r.beats(deny)))
             .filter(|r| !r.escapes(&self.rules))
             .filter(|r| access != Access::Socket || self.socket_override_applies(r))
@@ -216,6 +229,13 @@ impl Policy {
                 rule: unbeaten
                     .max_by_key(depth)
                     .or_else(|| denies.iter().copied().max_by_key(depth)),
+            };
+        }
+        if let Some((view, entry)) = private {
+            let local = entry.is_none() && access != Access::Socket;
+            return Verdict {
+                allowed: local || (entry.is_some() && access == Access::Socket && self.service_ipc),
+                rule: local.then_some(&view.root),
             };
         }
         Verdict {

@@ -43,7 +43,7 @@ is a historical implementation/verification record.
 - `tests/support/gate.rs`: Linux socket gate tests, including races and escapes.
 - `tests/support/precedence.rs`: override precedence tests shared by both host suites;
   computes expectations independently of `src/rules.rs`.
-- `tests/pi_profile.rs`: portable checks of the shipped `pi` profile.
+- `tests/private_directory.rs`: profile inheritance and validation for Linux private directories.
 - `tests/bubblewrap.rs`: actual Linux enforcement; needs bubblewrap 0.6.3+,
   permitted user namespaces/seccomp, Python 3, and public CA certificates.
 - `tests/seatbelt.rs`: actual macOS enforcement tests; `tests/fixtures/trust_roots.c`
@@ -79,10 +79,10 @@ The installer copies missing shipped profiles and AGENTS.md from the verified
 release archive. Existing files get individual overwrite prompts; decline/no
 terminal writes inactive versioned alternatives. `--overwrite-profiles` explicitly
 replaces regular shipped files. Custom named profiles are preserved.
-Default and pi inherit isolated; all four profiles have embedded fallbacks.
-`profiles/macos/` and `profiles/linux/` contain the native closed starters. Keep the
-`environment.keep` lists of both `pi.toml` files equal. The
-binary embeds its native fallbacks; the installer copies the matching platform
+Default inherits isolated. Default, isolated, and permissive have embedded fallbacks.
+For agent-specific profiles, use the [public agent guide](docs/LILBOX-AGENTS.md)
+and [profile reference](docs/profiles.md#configure-pi) to tailor grants to the
+machine. The binary embeds its native starters and the installer copies matching
 files from the archive. CWD/.lilbox/profile.toml overrides default unless -p is set.
 `init --project` creates only local policy with no-clobber publication; it does not
 install global profiles. Doctor runs only /usr/bin/true in disposable isolated

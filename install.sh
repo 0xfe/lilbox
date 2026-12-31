@@ -38,7 +38,7 @@ stage_profiles() {
     if archive_has "profiles/$platform/default.toml"; then
         profile_root=profiles/$platform
         shipped_files='default.toml permissive.toml isolated.toml'
-        # Releases before the pi profile use this layout too; --version can pin them.
+        # Honor the contents of a pinned older release that still bundled pi.
         if archive_has "$profile_root/pi.toml"; then shipped_files="$shipped_files pi.toml"; fi
         shipped_files="$shipped_files AGENTS.md"
     else

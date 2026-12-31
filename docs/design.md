@@ -53,7 +53,7 @@ the working directory is a grant root, not a detected Git repository root.
 | [src/trust.rs](../src/trust.rs) | Descriptor-backed profile identity, owner/mode checks, and pre-exec revalidation. |
 | [src/temporary.rs](../src/temporary.rs) | Read-only scratch selection and per-launch allocation. |
 | [src/launch.rs](../src/launch.rs) | Scratch directory validation, process hardening, Unix process replacement. |
-| [profiles/](../profiles/) | Embedded permissive/default/isolated/pi profiles; the agent guide is bundled from docs/. |
+| [profiles/](../profiles/) | Embedded permissive/default/isolated profiles; the agent guide is bundled from docs/. |
 | [tests/support/precedence.rs](../tests/support/precedence.rs) | Real-sandbox precedence tests shared by both backends, with an independent statement of the rule. |
 | [tests/support/gate.rs](../tests/support/gate.rs) | Linux socket gate tests: real clients, attempts to reach other sockets, races, and signals. |
 
@@ -149,8 +149,8 @@ The schema requires `version = 1`. Unknown fields in every configuration table,
 unknown enum values, and unsupported versions are errors. Profile names contain
 1–64 ASCII letters, digits, underscores, or hyphens; path traversal is rejected.
 
-`default`, `isolated`, `permissive`, and `pi` have embedded fallbacks only when
-genuinely absent. Default and pi extend isolated. The binary embeds native files from
+`default`, `isolated`, and `permissive` have embedded fallbacks only when
+genuinely absent. Default extends isolated. The binary embeds native files from
 `profiles/macos/` or `profiles/linux/`; permissive is shared. Invalid files,
 dangling symlinks, unsafe permissions, and unreadable sources fail.
 
@@ -273,6 +273,13 @@ canonical spelling. For a nonexistent descendant, it canonicalizes the nearest
 existing ancestor and appends the remaining components. A dangling symlink or
 other resolution error fails rather than weakening the policy. This covers aliases
 such as `/tmp` and `/private/tmp`, as well as existing user-created symlinks.
+
+Linux private directory declarations resolve to a tmpfs root and ordinary rules
+for their selected children. The mount planner places each tmpfs after its
+ancestors and before child binds. It opens selected sources with `O_PATH`,
+checks their type and descriptor path, and passes the descriptors to bubblewrap.
+Ancestor grants and the open baseline stop at this boundary. Denies and locked
+configuration paths still participate in the usual masking pass.
 
 In closed Linux profiles, bubblewrap recreates each symlink in its canonical
 parent directory. A grant can traverse several package links before reaching a

@@ -15,6 +15,7 @@ use std::{
     fs::{self, File},
     io::{Seek, Write},
     os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -104,7 +105,7 @@ impl Mounts {
     fn host_covered(&self, policy: &Policy, path: &Path, grants: &BTreeSet<PathBuf>) -> bool {
         grants.iter().any(|grant| {
             path.starts_with(grant)
-                && !policy.temporary_tmpfs.as_ref().is_some_and(|root| {
+                && !policy.tmpfs_roots().any(|root| {
                     path.starts_with(root) && (grant == root || !grant.starts_with(root))
                 })
         })
@@ -112,11 +113,7 @@ impl Mounts {
 
     /// Check baseline/grant write access; callers apply denies and ancestor pins.
     fn writable(&self, policy: &Policy, path: &Path) -> bool {
-        (policy.mode == Mode::Open
-            && !policy
-                .temporary_tmpfs
-                .as_ref()
-                .is_some_and(|root| path.starts_with(root)))
+        (policy.mode == Mode::Open && !policy.tmpfs_roots().any(|root| path.starts_with(root)))
             || self.host_covered(policy, path, &self.write)
     }
 
@@ -131,6 +128,31 @@ fn bind(args: &mut Vec<OsString>, path: &Path, write: bool) {
     args.push(if write { "--bind" } else { "--ro-bind" }.into());
     args.push(path.into());
     args.push(path.into());
+}
+
+/// Selected entries must stay bound to the validated object, including when
+/// an override reopens one after a parent has been masked.
+fn bind_entry(
+    args: &mut Vec<OsString>,
+    policy: &Policy,
+    path: &Path,
+    writable: bool,
+    fd: &mut impl FnMut(Option<&Path>) -> Result<String>,
+) -> Result<()> {
+    if policy
+        .view(path)
+        .is_some_and(|v| v.entries.contains_key(path))
+    {
+        let option = if writable {
+            "--bind-fd"
+        } else {
+            "--ro-bind-fd"
+        };
+        args.extend([option.into(), fd(Some(path))?.into(), path.into()]);
+    } else {
+        bind(args, path, writable);
+    }
+    Ok(())
 }
 
 /// Choose the syscall restriction for Unix sockets.
@@ -160,7 +182,7 @@ fn cover_denied(
     args: &mut Vec<OsString>,
     policy: &Policy,
     mounts: &Mounts,
-    mut empty_fd: impl FnMut() -> Result<String>,
+    fd: &mut impl FnMut(Option<&Path>) -> Result<String>,
 ) -> Result<()> {
     // Include every ancestor of a rule: mounting a reopened one again pins it, so
     // that it cannot be renamed to move a denied child out from under its mask.
@@ -186,7 +208,7 @@ fn cover_denied(
         // Something is mounted below this path, so it must exist in the sandbox.
         let passable = reopened.iter().any(|child| child.starts_with(path));
         if reopened.contains(path) {
-            bind(args, path, policy.region(path).write);
+            bind_entry(args, policy, path, policy.region(path).write, fd)?;
             done.push((path.clone(), Cover::Reopened));
             continue;
         }
@@ -199,10 +221,7 @@ fn cover_denied(
                 // when passable; bubblewrap would otherwise create a listable one.
                 passable
                     || mounts.visible(policy, path)
-                    || policy
-                        .temporary_tmpfs
-                        .as_ref()
-                        .is_some_and(|scratch| path.starts_with(scratch))
+                    || policy.tmpfs_roots().any(|root| path.starts_with(root))
             }
         };
         if !exposed {
@@ -222,7 +241,7 @@ fn cover_denied(
                 "--perms".into(),
                 "000".into(),
                 "--ro-bind-data".into(),
-                empty_fd()?.into(),
+                fd(None)?.into(),
                 path.into(),
             ]);
             done.push((path.clone(), Cover::Masked(false)));
@@ -242,7 +261,7 @@ fn cover_denied(
 /// Descriptor suppliers allow rendering placeholders without allocating memfds.
 fn arguments(
     policy: &Policy,
-    mut empty_fd: impl FnMut() -> Result<String>,
+    mut fd: impl FnMut(Option<&Path>) -> Result<String>,
     seccomp_fd: &str,
 ) -> Result<Vec<OsString>> {
     let unix = unix_sockets(policy);
@@ -313,6 +332,7 @@ fn arguments(
             .rules
             .iter()
             .filter(|rule| exposes(policy, rule))
+            .chain(policy.private_directories.iter().map(|v| &v.root))
             .flat_map(|rule| rule.paths().map(Clone::clone))
             .collect();
         while let Some(path) = pending.pop() {
@@ -344,10 +364,14 @@ fn arguments(
     // Only bind already-granted host trees;
     // binding a synthetic ancestor in closed mode would leak ungranted files.
     let mut bindings: BTreeSet<_> = mounts.read.union(&mounts.write).cloned().collect();
-    if let Some(path) = &policy.temporary_tmpfs {
-        bindings.insert(path.clone());
-    }
-    for rule in mounts.deny.iter().chain(&mounts.read).chain(&mounts.write) {
+    bindings.extend(policy.tmpfs_roots().map(Path::to_path_buf));
+    for rule in mounts
+        .deny
+        .iter()
+        .chain(&mounts.read)
+        .chain(&mounts.write)
+        .chain(policy.private_directories.iter().map(|v| &v.root.resolved))
+    {
         bindings.extend(
             rule.ancestors()
                 .skip(1)
@@ -360,7 +384,7 @@ fn arguments(
         if covered(path, &mounts.deny) {
             continue;
         }
-        if policy.temporary_tmpfs.as_ref() == Some(path) {
+        if policy.tmpfs_roots().any(|root| root == path) {
             args.extend([
                 "--perms".into(),
                 "700".into(),
@@ -370,8 +394,12 @@ fn arguments(
             continue;
         }
         let writable = mounts.writable(policy, path);
-        if path.try_exists()? {
-            bind(&mut args, path, writable);
+        if policy
+            .view(path)
+            .is_some_and(|v| v.entries.contains_key(path))
+            || path.try_exists()?
+        {
+            bind_entry(&mut args, policy, path, writable, &mut fd)?;
         } else if writable {
             args.extend(["--bind-try".into(), path.into(), path.into()]);
         }
@@ -389,7 +417,7 @@ fn arguments(
         ]
         .map(Into::into),
     );
-    cover_denied(&mut args, policy, &mounts, &mut empty_fd)?;
+    cover_denied(&mut args, policy, &mounts, &mut fd)?;
     if policy.mode == Mode::Closed {
         args.extend(["--remount-ro".into(), "/".into()]);
     }
@@ -405,6 +433,23 @@ fn arguments(
         }
     }
     Ok(args)
+}
+
+/// Pin the selected host object through mount setup. Refuse a renamed source,
+/// symlink or special file rather than following a changed path.
+fn open_private_entry(path: &Path) -> Result<File> {
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("cannot open private directory entry {}", path.display()))?;
+    let meta = file.metadata()?;
+    if !(meta.is_file() || meta.is_dir())
+        || fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))? != path
+    {
+        bail!("private directory entry changed: {}", path.display());
+    }
+    Ok(file)
 }
 
 /// Store policy bytes in an anonymous file positioned for bubblewrap to read.
@@ -426,7 +471,16 @@ fn memory_file(name: &std::ffi::CStr, data: &[u8]) -> Result<File> {
 impl Backend for Bubblewrap {
     /// Render shell-quoted diagnostic text; execution uses the original argv vector.
     fn render(&self, policy: &Policy) -> Result<String> {
-        let args = arguments(policy, || Ok("<empty-file-fd>".into()), "<seccomp-fd>")?;
+        let args = arguments(
+            policy,
+            |path| {
+                Ok(path.map_or_else(
+                    || "<empty-file-fd>".into(),
+                    |p| format!("<bind-fd:{}>", p.display()),
+                ))
+            },
+            "<seccomp-fd>",
+        )?;
         let mut output = format!(
             "# bubblewrap arguments; fd placeholders are supplied by lilbox\n# seccomp: {}; runtime.service_ipc={}\n{}{}",
             seccomp::description(policy.network),
@@ -465,10 +519,13 @@ impl Backend for Bubblewrap {
         let mut files = vec![filter];
         let args = arguments(
             policy,
-            || {
-                let empty = memory_file(c"lilbox-empty", &[])?;
-                let fd = empty.as_raw_fd().to_string();
-                files.push(empty);
+            |path| {
+                let file = match path {
+                    Some(path) => open_private_entry(path)?,
+                    None => memory_file(c"lilbox-empty", &[])?,
+                };
+                let fd = file.as_raw_fd().to_string();
+                files.push(file);
                 Ok(fd)
             },
             &filter_fd,
@@ -517,7 +574,7 @@ mod tests {
                 "version=1\nmode='{mode}'\n[filesystem]\nprotect_credentials=false\nallow_write=['${{CWD}}']\nallow_read=['scratch/exposed']\ndeny=['scratch/hidden/secret']\n[runtime]\nbasic=true\ntemporary_directory=true\ntemp_dir='private'"
             )).unwrap();
             let policy = Policy::resolve(&profile, &paths).unwrap();
-            let args = arguments(&policy, || Ok("10".into()), "11").unwrap();
+            let args = arguments(&policy, |_| Ok("10".into()), "11").unwrap();
             let host_binds: BTreeSet<_> = args
                 .windows(3)
                 .filter(|args| args[0] == "--bind" || args[0] == "--ro-bind")

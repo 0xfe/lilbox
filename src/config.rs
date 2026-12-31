@@ -23,19 +23,11 @@ pub const ISOLATED_PROFILE: &str = include_str!("../profiles/macos/isolated.toml
 #[cfg(not(target_os = "macos"))]
 pub const ISOLATED_PROFILE: &str = include_str!("../profiles/linux/isolated.toml");
 
-/// Pi coding agent profile; state handling differs because Linux cannot grant
-/// writing a lock file that does not exist yet beside read-only settings.
-#[cfg(target_os = "macos")]
-pub const PI_PROFILE: &str = include_str!("../profiles/macos/pi.toml");
-#[cfg(not(target_os = "macos"))]
-pub const PI_PROFILE: &str = include_str!("../profiles/linux/pi.toml");
-
 /// Every shipped profile with its embedded text, used when its file is absent.
 pub const SHIPPED_PROFILES: &[(&str, &str)] = &[
     ("default", DEFAULT_PROFILE),
     ("permissive", PERMISSIVE_PROFILE),
     ("isolated", ISOLATED_PROFILE),
-    ("pi", PI_PROFILE),
 ];
 
 /// Look up the embedded text of a shipped profile by exact name.
@@ -102,11 +94,27 @@ pub struct Filesystem {
     pub allow_read: Vec<String>,
     /// Subtrees that may also be modified; these include read access.
     pub allow_write: Vec<String>,
+    /// Per-run writable Linux directories containing selected host entries.
+    pub private_directory: Vec<PrivateDirectory>,
     /// Subtrees excluded even when covered by a broader grant.
     pub deny: Vec<String>,
     /// Exceptions to denies from the same or an earlier profile.
     #[serde(rename = "override")]
     pub overrides: Overrides,
+}
+
+/// Mount selected immediate children of a host directory into a fresh Linux tmpfs.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateDirectory {
+    /// Directory to present at the same path inside the sandbox.
+    pub path: String,
+    /// Existing host children mounted read-only.
+    #[serde(default)]
+    pub read_only: Vec<String>,
+    /// Existing host children mounted read-write.
+    #[serde(default)]
+    pub read_write: Vec<String>,
 }
 
 impl Filesystem {
@@ -155,6 +163,7 @@ impl Default for Filesystem {
     fn default() -> Self {
         Self {
             protect_credentials: true,
+            private_directory: vec![],
             allow_read: vec![],
             allow_write: vec![],
             deny: vec![],
@@ -334,6 +343,7 @@ impl LoadedProfile {
         for source in targets.chain(&self.sources) {
             policy.protect(source)?;
         }
+        policy.validate_private_directories(paths)?;
         #[cfg(target_os = "linux")]
         policy.ignore_missing_denies()?;
         Ok(policy)

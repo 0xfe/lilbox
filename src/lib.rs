@@ -11,6 +11,7 @@ pub mod environment;
 pub mod inspect;
 pub mod launch;
 pub mod policy;
+mod private_directory;
 pub mod profiles;
 pub mod rules;
 pub mod temporary;

@@ -202,6 +202,66 @@ fn closed_grant_through_nested_package_links() {
     ));
 }
 
+/// A writable ancestor must not re-expose siblings or turn a file bind writable.
+#[test]
+#[ignore = "requires Linux bubblewrap and user namespaces; run just test-sandbox"]
+fn private_directory_separates_host_entries_from_per_run_state() {
+    let f = Fixture::new();
+    let dir = f.work.join("agent");
+    fs::create_dir_all(dir.join("sessions")).unwrap();
+    fs::write(dir.join("settings"), "regular").unwrap();
+    fs::write(dir.join("hidden"), "host only").unwrap();
+    symlink("absent", dir.join("hidden-link")).unwrap();
+    fs::write(dir.join("sessions/private"), "excluded").unwrap();
+    f.profile("private", "version=1\nextends='isolated'\nnetwork='allow'\n[filesystem]\ndeny=['agent/sessions/private']\n[[filesystem.private_directory]]\npath='agent'\nread_only=['settings']\nread_write=['sessions']");
+    for _ in 0..2 {
+        let out = f.run(
+            "private",
+            &[
+                "/bin/sh",
+                "-ec",
+                r#"
+            test "$(cat agent/settings)" = regular
+            if (echo changed > agent/settings) 2>/dev/null; then exit 1; fi
+            test ! -e agent/hidden
+            test ! -L agent/hidden-link
+            test ! -e agent/settings.lock
+            mkdir agent/settings.lock
+            echo local > agent/hidden
+            echo saved >> agent/sessions/log
+            if cat agent/sessions/private 2>/dev/null; then exit 1; fi
+        "#,
+            ],
+        );
+        succeeds(out);
+    }
+    assert!(!dir.join("settings.lock").exists());
+    assert_eq!(fs::read_to_string(dir.join("hidden")).unwrap(), "host only");
+    assert_eq!(fs::read_to_string(dir.join("settings")).unwrap(), "regular");
+    assert_eq!(
+        fs::read_to_string(dir.join("sessions/log")).unwrap(),
+        "saved\nsaved\n"
+    );
+    let can = |op, path| {
+        f.command("private")
+            .args(["profile", "cani", op, path])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    assert!(!can("read-path", "agent/hidden"));
+    assert!(can("write-path", "agent/hidden-link"));
+    assert!(!can("write-path", "agent/settings"));
+    assert!(can("write-path", "agent/settings.lock"));
+    assert!(can("write-path", "agent/sessions/log"));
+    assert!(!can("read-path", "agent/sessions/private"));
+    // An open baseline also stops at the private mount.
+    f.profile("private-open", "version=1\nextends='private'\nmode='open'");
+    succeeds(f.run("private-open", &["/bin/sh", "-ec",
+        "test ! -e agent/hidden && test ! -e agent/settings.lock && ! (echo bad > agent/settings)"]));
+}
+
 /// Missing denies must not freeze parents, and the notice must list at most three.
 #[test]
 #[ignore = "requires Linux bubblewrap and user namespaces; run just test-sandbox"]
