@@ -1,7 +1,7 @@
 # Example profiles
 
 These are editable starting points. The installer copies only the shipped `default`,
-`permissive`, `isolated`, and `pi` profiles plus AGENTS.md; it does not install this gallery.
+`permissive`, and `isolated` profiles plus AGENTS.md; it does not install this gallery.
 
 | Profile | Parent | Effective behavior |
 | --- | --- | --- |

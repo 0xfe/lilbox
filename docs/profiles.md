@@ -138,23 +138,23 @@ cannot establish that its content is safe or stop a malicious same-UID writer.
 
 ## Shipped profile comparison
 
-The installer copies the native platform's `default.toml`, `isolated.toml`, and
-`pi.toml`, plus the shared `permissive.toml`. All four names have embedded fallbacks.
+The installer copies the native platform's `default.toml` and `isolated.toml`,
+plus the shared `permissive.toml`. These three names have embedded fallbacks.
 Archives contain both [macOS](../profiles/macos/default.toml) and
 [Linux](../profiles/linux/default.toml) configurations; the executable selects at
 compile time.
 
-| Setting | `default` | `isolated` | `permissive` | `pi` |
-| --- | --- | --- | --- | --- |
-| Parent | `isolated` | None | None | `isolated` |
-| `mode` | `closed` | `closed` | `open` | `closed` |
-| `network` | `allow` | `deny` | `allow` | `allow` |
-| `environment.inherit` | `false` | `false` | `true` | `false` |
-| `runtime.basic` | `true` | `true` | `false`; open baseline supplies runtime operations | `true` |
-| `runtime.service_ipc` | `false` | `false` | `true` | `false` |
-| `runtime.clipboard` | Closed | Closed | `true` | `true` on macOS; closed on Linux |
-| `runtime.temp_dir` | `auto` | `auto` | `system` | `auto` |
-| `filesystem.protect_credentials` | `true` | `true` | `true` | `true` |
+| Setting | `default` | `isolated` | `permissive` |
+| --- | --- | --- | --- |
+| Parent | `isolated` | None | None |
+| `mode` | `closed` | `closed` | `open` |
+| `network` | `allow` | `deny` | `allow` |
+| `environment.inherit` | `false` | `false` | `true` |
+| `runtime.basic` | `true` | `true` | `false`; open baseline supplies runtime operations |
+| `runtime.service_ipc` | `false` | `false` | `true` |
+| `runtime.clipboard` | Closed | Closed | `true` |
+| `runtime.temp_dir` | `auto` | `auto` | `system` |
+| `filesystem.protect_credentials` | `true` | `true` | `true` |
 
 Existing installed profiles are preserved until explicitly replaced. Upgrading the
 binary alone does not convert an old open default into the new closed default.
@@ -189,71 +189,30 @@ A custom CA variable also needs a read grant for its referenced bundle.
 `permissive` remains the explicit broad-access option. It permits unrelated host
 files except protected paths, service IPC, and the system temporary directory.
 
-### The pi profile
+### Configure pi
 
-`pi` runs the [pi coding agent](https://pi.dev):
+Create a named profile or project profile using the
+[agent guide](LILBOX-AGENTS.md). Existing installed pi profiles remain usable
+after an upgrade. For a new profile, start with `extends = "isolated"`.
 
-```sh
-lilbox -p pi pi
-```
-
-Pi's launcher, releases, extensions, settings, and model configuration can run code
-the next time pi starts, even outside the sandbox. The profile keeps them read-only.
-
-| Access | macOS | Linux |
-| --- | --- | --- |
-| Read-only | `~/.pi/agent`, including saved logins. | `~/.pi/agent/bin` and `~/.pi/agent/install`. The rest of `~/.pi/agent` is not visible. |
-| Pi state writes | `sessions`, `models-store.json`, and four `*.lock` paths in `~/.pi/agent`. | `~/.pi/lilbox`, a separate agent directory set with `PI_CODING_AGENT_DIR`. |
-| First use | Run `pi` once outside lilbox, and log in there. | `mkdir -p -m 700 ~/.pi/lilbox`, then `/login` inside the sandbox. |
-| Settings changes | Outside lilbox. | Inside lilbox; they apply to sandboxed pi only. |
-| `pi update` | Outside lilbox. | Outside lilbox. |
-
-Why the platforms differ:
-
-- Pi creates a lock file beside `settings.json`, `auth.json`, and `trust.json`, even
-  to read them. Without the locks, pi does not start.
-- macOS can grant a lock path before it exists. A Linux mount cannot.
-- **Linux:** never point unsandboxed pi at `~/.pi/lilbox`. A sandboxed program can
-  write extensions there, which would then run unconfined. They also load in later
-  sandboxed runs, in any project.
-
-Both platforms also grant:
-
-- **Reads:** `~/.local/bin`, `~/.agents/skills`, `~/.gitconfig`, and `~/.config/git`.
-- **Node reads:** `~/.local/share/pi-node`, `~/.nvm`, `~/.volta`, and `~/.npm-global`,
-  plus `/opt/homebrew` on macOS or `/opt` on Linux.
-- **macOS tool reads:** `/Library/Developer` and Xcode's developer directory.
-- **Variables:** PATH, `TERM_PROGRAM`, `PI_OFFLINE`, `PI_SKIP_VERSION_CHECK`, proxy and
-  CA settings, and the API-key variables of pi's model providers.
-
-Limits:
-
-- Commands that pi runs can read every kept key. On macOS they can also read the
-  logins saved in `~/.pi/agent/auth.json`. Networking is unrestricted.
-- **macOS:** commands that pi runs can read and change the [clipboard](#clipboard).
-- **Linux:** pi copies through the terminal. Pasting images does not work.
-- Provider keys are listed by name. `*_API_KEY` would also pass unrelated keys.
-- **macOS:** a hostile program can swap `models-store.json` or a `*.lock` path for a
-  link to a read-only path, such as pi's extensions. The next launch then grants
-  writing there. See
-  [symlinks in granted directories](security.md#symlinks-in-granted-directories).
-- AWS, Cloudflare, and Google service-account credentials are not kept. They usually
-  control a whole cloud account.
-- Language toolchains and package caches are not granted.
-
-Add what you need in a child profile, for example `~/.config/lilbox/my-pi.toml`:
-
-```toml
-version = 1
-extends = "pi"
-
-[filesystem]
-allow_read = ["~/.rustup", "~/.cargo/bin"]
-allow_write = ["~/.cargo/registry", "~/.cargo/git"]
-
-[environment]
-keep = ["CLOUDFLARE_API_KEY", "CLOUDFLARE_ACCOUNT_ID"]
-```
+1. Locate pi, follow its launcher symlinks, and find its Node executable and
+   shared libraries. Grant read access to the paths actually used and make sure
+   the sandbox's `PATH` selects the same launcher and runtime.
+2. Choose the provider and state to share. For an online provider set
+   `network = "allow"`. Keep only the necessary exported key and proxy/CA
+   variables, or grant read access to the saved login file if requested.
+3. On Linux, use a [private directory](#private-directories) for regular
+   settings and private locks. Alternatively, point `PI_CODING_AGENT_DIR` to a
+   separate writable state directory used exclusively inside lilbox.
+4. On macOS, Seatbelt can permit creation of named locks. For a typical pi
+   installation, allow reads of the installed code and selected configuration,
+   and writes to `sessions/`, `models-store.json`, and the `.lock` paths for
+   settings, auth, trust, and the model store. Verify the names for the installed
+   version. Log in and update shared settings outside the sandbox. Review the
+   [macOS symlink limitations](security.md#symlinks-in-granted-directories).
+5. Run `profile check`, then launch both `pi --version` and
+   `pi --offline --list-models` through the profile. Check that the intended
+   model appears before making a provider request.
 
 ### Basic runtime grants
 
@@ -448,13 +407,10 @@ grants are mounted after their parents; `/proc`, `/dev`, and `/sys` are reserved
 
 On Linux, `[[filesystem.private_directory]]` presents a fresh, writable,
 mode-0700 tmpfs at an existing directory for each launch. Only the selected
-host children appear there. For example, a child of the pi profile can use the
-regular agent configuration directly:
+host children appear there. For a machine-specific pi profile, add the following
+to the launcher, runtime, and provider grants chosen above:
 
 ```toml
-version = 1
-extends = "pi"
-
 [environment.set]
 PI_CODING_AGENT_DIR = "~/.pi/agent"
 
@@ -478,7 +434,7 @@ read_write = ["sessions"]
   tmpfs, including in open mode. Existing denies still apply inside mounted entries.
 - Use `profile show --origins` to inspect selections and `profile cani write-path`
   to distinguish private writes from writes to host entries. macOS rejects this
-  option and the shipped macOS pi profile already supports regular configuration.
+  option. Use named lock path grants on macOS.
 
 ### Missing denied paths
 
@@ -581,12 +537,9 @@ keychain isolation. Linux rejects an explicit false setting as unsupported.
 - Copied files arrive as paths. Programs still need read access to those files.
 
 **Copying without opening it:** many terminals accept text to copy from programs
-(OSC 52). Programs can then set the clipboard, but not read it. For pi on macOS:
+(OSC 52). Programs can then set the clipboard, but not read it. For pi on macOS, add these settings to your profile:
 
 ```toml
-version = 1
-extends = "pi"
-
 [runtime]
 clipboard = false
 

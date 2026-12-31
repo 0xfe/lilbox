@@ -106,11 +106,14 @@ esac
 '''.encode()
                 member.size = len(content)
                 bundle.addfile(member, io.BytesIO(content))
-            if layout == 'native':
+            if layout in ('native', 'native-with-pi'):
                 files = [(f'profiles/{platform}/{name}', ROOT / 'profiles' / platform / name)
-                         for platform in ('macos', 'linux') for name in ('default.toml', 'isolated.toml', 'pi.toml')]
+                         for platform in ('macos', 'linux') for name in ('default.toml', 'isolated.toml')]
                 files += [('profiles/permissive.toml', ROOT / 'profiles/permissive.toml'),
                           ('docs/LILBOX-AGENTS.md', ROOT / 'docs/LILBOX-AGENTS.md')]
+                if layout == 'native-with-pi':
+                    # Stand-in file for a pinned older release.
+                    files.append(('profiles/linux/pi.toml', ROOT / 'profiles/linux/isolated.toml'))
             else:
                 platform = 'macos' if 'apple' in target else 'linux'
                 files = [(f'profiles/{name}', ROOT / 'profiles' / platform / name)
@@ -307,7 +310,7 @@ esac
         result = self.install('--version', version)
         self.assertEqual(result.returncode, 0, result.stderr)
         config = self.home / '.config/lilbox'
-        for name in ('default', 'permissive', 'isolated', 'pi'):
+        for name in ('default', 'permissive', 'isolated'):
             self.assertEqual((config / f'{name}.toml').read_bytes(), profile_source(f'{name}.toml').read_bytes())
         custom = config / 'default.toml'
         custom.write_text('# Handwritten profile; must survive upgrades.\n')
@@ -420,9 +423,25 @@ Read {config}/AGENTS.md and create a new profile for [..this project..] and show
         self.assertEqual(sorted(p.name for p in config.iterdir()), ['default.toml', 'isolated.toml'])
         self.assertIn(f'/blob/v{VERSION}/docs/profiles.md'.encode(), result.stdout)
 
-    # A pinned release from before the pi profile still installs everything it has.
-    def test_native_archive_without_pi_profile(self):
-        self.archive(omit='profiles/linux/pi.toml')
+    # Updating the generic starters must preserve an existing application profile.
+    def test_native_archive_preserves_existing_pi_profile(self):
+        config = self.home / '.config/lilbox'
+        config.mkdir(parents=True)
+        pi = config / 'pi.toml'
+        pi.write_text("version=1\nextends='isolated'\n")
+        self.archive()
+        result = self.install('--version', VERSION, '--overwrite-profiles')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(pi.read_text(), "version=1\nextends='isolated'\n")
+
+    def test_pinned_archive_with_pi(self):
+        self.archive(layout='native-with-pi')
+        result = self.install('--version', VERSION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.home / '.config/lilbox/pi.toml').is_file())
+
+    def test_native_archive_has_only_generic_starters(self):
+        self.archive()
         result = self.install('--version', VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         config = self.home / '.config/lilbox'
@@ -515,18 +534,18 @@ Read {config}/AGENTS.md and create a new profile for [..this project..] and show
         version = self.real_archive()
         config = self.home / '.config/lilbox'
         config.mkdir(parents=True)
-        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'pi.toml', 'AGENTS.md'):
+        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'AGENTS.md'):
             (config / name).write_text('user custom file')
         (config / 'work.toml').write_text('custom named profile')
         self.interactive_install(version, 'n')
-        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'pi.toml', 'AGENTS.md'):
+        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'AGENTS.md'):
             self.assertEqual((config / name).read_text(), 'user custom file')
             source = (ROOT / 'docs/LILBOX-AGENTS.md') if name == 'AGENTS.md' else profile_source(name)
             self.assertEqual((config / f'{name}.{version}').read_bytes(), source.read_bytes())
         output = self.interactive_install(version, 'yes')
         self.assertNotIn(b'Tell your coding agent', output)
         self.assertEqual(output.count(b'To get started, prompt your coding agent with:'), 1)
-        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'pi.toml', 'AGENTS.md'):
+        for name in ('default.toml', 'permissive.toml', 'isolated.toml', 'AGENTS.md'):
             source = (ROOT / 'docs/LILBOX-AGENTS.md') if name == 'AGENTS.md' else profile_source(name)
             self.assertEqual((config / name).read_bytes(), source.read_bytes())
         self.assertEqual((config / 'work.toml').read_text(), 'custom named profile')
@@ -536,11 +555,11 @@ Read {config}/AGENTS.md and create a new profile for [..this project..] and show
         version = self.real_archive()
         config = self.home / '.config/lilbox'
         config.mkdir(parents=True)
-        names = ('default.toml', 'permissive.toml', 'isolated.toml', 'pi.toml', 'AGENTS.md')
+        names = ('default.toml', 'permissive.toml', 'isolated.toml', 'AGENTS.md')
         for name in names:
             (config / name).write_text('user custom file')
-        output = self.interactive_install(version, ['yes', 'n', 'yes', 'n', 'n'])
-        self.assertEqual(output.count(b'[y/N]'), 5)
+        output = self.interactive_install(version, ['yes', 'n', 'yes', 'n'])
+        self.assertEqual(output.count(b'[y/N]'), len(names))
         for index, name in enumerate(names):
             if index in (0, 2):
                 self.assertEqual((config / name).read_bytes(), profile_source(name).read_bytes())

@@ -53,7 +53,7 @@ the working directory is a grant root, not a detected Git repository root.
 | [src/trust.rs](../src/trust.rs) | Descriptor-backed profile identity, owner/mode checks, and pre-exec revalidation. |
 | [src/temporary.rs](../src/temporary.rs) | Read-only scratch selection and per-launch allocation. |
 | [src/launch.rs](../src/launch.rs) | Scratch directory validation, process hardening, Unix process replacement. |
-| [profiles/](../profiles/) | Embedded permissive/default/isolated/pi profiles; the agent guide is bundled from docs/. |
+| [profiles/](../profiles/) | Embedded permissive/default/isolated profiles; the agent guide is bundled from docs/. |
 | [tests/support/precedence.rs](../tests/support/precedence.rs) | Real-sandbox precedence tests shared by both backends, with an independent statement of the rule. |
 | [tests/support/gate.rs](../tests/support/gate.rs) | Linux socket gate tests: real clients, attempts to reach other sockets, races, and signals. |
 
@@ -149,8 +149,8 @@ The schema requires `version = 1`. Unknown fields in every configuration table,
 unknown enum values, and unsupported versions are errors. Profile names contain
 1–64 ASCII letters, digits, underscores, or hyphens; path traversal is rejected.
 
-`default`, `isolated`, `permissive`, and `pi` have embedded fallbacks only when
-genuinely absent. Default and pi extend isolated. The binary embeds native files from
+`default`, `isolated`, and `permissive` have embedded fallbacks only when
+genuinely absent. Default extends isolated. The binary embeds native files from
 `profiles/macos/` or `profiles/linux/`; permissive is shared. Invalid files,
 dangling symlinks, unsafe permissions, and unreadable sources fail.
 

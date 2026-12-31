@@ -57,10 +57,19 @@ special paths may return indeterminate. Execution still needs accessible librari
 `default.toml` extends `isolated`: closed filesystem, online networking, explicit
 coding-tool/cache/agent-state grants, and a small environment keep list.
 `permissive.toml` is the explicit open option. `isolated.toml` is closed/offline.
-`pi.toml` runs the pi coding agent; extend it rather than copying it.
-All four have embedded fallbacks; the installer copies the native OS
+These three starters have embedded fallbacks; the installer copies the native OS
 configurations from the release archive.
 Existing installed files retain their behavior until explicitly replaced.
+
+For pi, create a profile for the installed launcher, Node runtime, and requested
+provider. Resolve symlinks and inspect runtime library paths. Start from
+`isolated` and keep executable code and extensions read-only. On Linux, use
+a private directory for regular pi settings with per-run locks, or select a
+separate agent directory. On macOS, grant the specific lock and session paths.
+Expose saved logins when the user requests them. Verify both `pi --version` and
+`pi --offline --list-models` inside the resulting profile. An existing
+`pi.toml` remains usable, including as the parent of other profiles.
+[Pi setup notes](https://github.com/0xfe/lilbox/blob/main/docs/profiles.md#configure-pi)
 
 Create a project scaffold outside the sandbox:
 
@@ -216,7 +225,7 @@ flag only with the user's authorization.
 ```sh
 lilbox codex
 lilbox -p work claude
-lilbox -p pi pi
+lilbox -p work pi
 lilbox exec cargo test
 lilbox shell
 ```

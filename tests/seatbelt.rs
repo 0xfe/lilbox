@@ -570,7 +570,6 @@ fn clipboard_access_follows_the_profile() {
     let paste = ["/usr/bin/pbpaste", "-pboard", "ruler"];
     for (profile, open) in [
         ("permissive", true),
-        ("pi", true),
         ("reopened", true),
         ("default", false),
         ("isolated", false),

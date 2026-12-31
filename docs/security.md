@@ -104,11 +104,11 @@ from programs inside:
 
 ### Run the pi coding agent
 
-The shipped `pi` profile keeps pi's own code, extensions, and settings read-only.
-On macOS, [the remaining symlink gaps](#symlinks-in-granted-directories) can still
-defeat this at the next launch.
-Commands that pi runs can still read its provider keys. On macOS they can also read
-its saved logins. See [the pi profile](profiles.md#the-pi-profile).
+Keep pi's launcher, packages, extensions, and settings read-only when creating
+a profile. Commands that pi runs can read credentials supplied as environment
+variables or readable login files. Choose the provider access the user needs.
+See [pi setup](profiles.md#configure-pi) and the
+[macOS symlink limitations](#symlinks-in-granted-directories).
 
 ## Networking and certificates
 
@@ -163,7 +163,7 @@ socket that is not below a denied path, not only those in granted directories.
 native TLS discovery. Linux rejects that setting as unsupported.
 
 `runtime.clipboard=true` lets programs read everything you copy, including passwords
-from a password manager, and replace it. It is on in `permissive`, and in `pi` on macOS.
+from a password manager, and replace it. It is on in `permissive`.
 See [clipboard](profiles.md#clipboard).
 
 ## Security boundaries

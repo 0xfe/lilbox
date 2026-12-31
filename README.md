@@ -43,12 +43,11 @@ Then create a new profile for your project with your favourite coding agent usin
 Read ~/.config/lilbox/AGENTS.md and create a new lilbox profile for this git repo with sane secure defaults, to work with the pi coding agent.
 ```
 
-Now you can run your agent or command inside lilbox.
+The [public agent guide](docs/LILBOX-AGENTS.md) and [pi setup notes](docs/profiles.md#configure-pi) describe how to choose grants for the local installation. Then run the agent with the generated profile.
 
 
 ```sh
 lilbox pi                     # launch pi with the profile in .lilbox/profile.toml
-lilbox -p pi pi               # launch pi with the bundled pi profile
 lilbox [-p <profile>] shell   # launch a shell with the given profile
 ```
 
@@ -103,14 +102,12 @@ profiles are still installed by the installer.
 The global profile directory is selected by `--config-dir DIR`, then
 `$XDG_CONFIG_HOME/lilbox`, then `~/.config/lilbox`.
 
-Each global profile is a `NAME.toml` file. `default`, `isolated`, `permissive`, and
-`pi` have embedded fallbacks.
+Each global profile is a `NAME.toml` file. `default`, `isolated`, and `permissive` have embedded fallbacks.
 
 | Starter | Filesystem | Network |
 | --- | --- | --- |
 | `default` | Closed; workspace, coding tools, agent state, and selected caches. | Allowed |
 | `isolated` | Closed; system tools, workspace, and scratch storage. | Denied |
-| `pi` | Closed; workspace and [pi](https://pi.dev) session state. Pi's own code is read-only. See [first use](docs/profiles.md#the-pi-profile). | Allowed |
 | [`permissive`](profiles/permissive.toml) | Broad host access with credential-path exclusions. | Allowed |
 
 Sources: [macOS profiles](profiles/macos/default.toml),
@@ -178,7 +175,7 @@ to test specific behavior.
 ```sh
 lilbox profile show --origins       # sample lists and label inherited settings
 lilbox profile show --all --origins # expand every list
-lilbox -p pi profile cani read-path ~/.ssh/id_ed25519
+lilbox -p default profile cani read-path ~/.ssh/id_ed25519
 lilbox profile cani write-path ./output.txt
 lilbox profile cani execute-path /usr/bin/python3
 lilbox profile cani connect-socket ~/.docker/run/docker.sock
