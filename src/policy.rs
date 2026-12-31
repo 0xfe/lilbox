@@ -119,6 +119,8 @@ pub struct Policy {
     /// Whether a profile asked for `clipboard` explicitly. Linux cannot separate it
     /// from other desktop access, so it rejects requests that it cannot honor.
     pub clipboard_explicit: bool,
+    /// Private directory roots and their selected host children.
+    pub(crate) private_directories: Vec<crate::private_directory::View>,
     /// Mount a fresh Linux tmpfs here; no host directory is created or reused.
     pub temporary_tmpfs: Option<PathBuf>,
 }
@@ -224,8 +226,12 @@ impl Policy {
             },
             clipboard_explicit: profile.runtime.clipboard.is_some(),
             temporary_tmpfs: None,
+            private_directories: Vec::new(),
         };
         for (index, layer) in layers.iter().enumerate() {
+            for directory in &layer.filesystem.private_directory {
+                policy.add_private_directory(directory, paths, index + 1, &layer.origin)?;
+            }
             for (field, inputs, effect) in layer.filesystem.rules() {
                 for input in inputs {
                     policy.rules.push(rule(
@@ -268,6 +274,7 @@ impl Policy {
         // Protect an existing project policy even when -p selected another profile.
         // Linux's documented absent-deny limitation also applies to this pathname.
         policy.protect(&paths.cwd.join(".lilbox/profile.toml"))?;
+        policy.validate_private_directories(paths)?;
         policy.validate_overrides(&credentials, last(|l| l.sets_network))?;
         Ok(policy)
     }
@@ -311,7 +318,7 @@ pub struct Layer {
 }
 
 /// Resolve one expanded path into a rule, following existing symlinks.
-fn rule(
+pub(crate) fn rule(
     path: &Path,
     effect: Effect,
     layer: usize,
@@ -459,6 +466,14 @@ pub fn path_aliases(path: &Path) -> Result<BTreeSet<PathBuf>> {
 
 /// Validate a path and return it as written, then with symlinks resolved.
 fn spellings(path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let lexical = lexical_path(path)?;
+    let canonical = canonicalize_future(&lexical)?;
+    path_text(&canonical)?;
+    Ok((lexical, canonical))
+}
+
+/// Validate and normalize a spelling without touching the host filesystem.
+pub(crate) fn lexical_path(path: &Path) -> Result<PathBuf> {
     let text = path_text(path)?;
     if !path.is_absolute()
         || text.chars().any(char::is_control)
@@ -469,10 +484,7 @@ fn spellings(path: &Path) -> Result<(PathBuf, PathBuf)> {
             path.display()
         );
     }
-    let lexical: PathBuf = path.components().collect();
-    let canonical = canonicalize_future(&lexical)?;
-    path_text(&canonical)?;
-    Ok((lexical, canonical))
+    Ok(path.components().collect())
 }
 
 /// Resolve existing symlink ancestors while retaining nonexistent suffixes.

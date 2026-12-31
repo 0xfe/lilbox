@@ -274,6 +274,13 @@ existing ancestor and appends the remaining components. A dangling symlink or
 other resolution error fails rather than weakening the policy. This covers aliases
 such as `/tmp` and `/private/tmp`, as well as existing user-created symlinks.
 
+Linux private directory declarations resolve to a tmpfs root and ordinary rules
+for their selected children. The mount planner places each tmpfs after its
+ancestors and before child binds. It opens selected sources with `O_PATH`,
+checks their type and descriptor path, and passes the descriptors to bubblewrap.
+Ancestor grants and the open baseline stop at this boundary. Denies and locked
+configuration paths still participate in the usual masking pass.
+
 In closed Linux profiles, bubblewrap recreates each symlink in its canonical
 parent directory. A grant can traverse several package links before reaching a
 file, even when the containing package tree is outside the grants.

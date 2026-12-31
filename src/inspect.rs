@@ -380,8 +380,8 @@ fn path_answer(
     access: Access,
     execute: bool,
 ) -> Result<Answer> {
-    let aliases = resolve_path(input, paths)?;
     let written: PathBuf = expand_path(input, paths)?.components().collect();
+    let aliases = policy.inspection_aliases(&written)?;
     let mut verdict = path_verdict(policy, &aliases, access);
     // Linux mounts only paths that exist at startup, so an absent grant gives
     // nothing and the nearest existing ancestor decides. Launch creates requested
@@ -415,6 +415,24 @@ fn path_answer(
         result.reason.push_str(&note);
         return Ok(result);
     }
+    if let Some(root) = verdict
+        .rule
+        .filter(|r| r.field == "filesystem.private_directory.path")
+    {
+        if aliases.contains(&root.resolved) {
+            return Ok(answer(
+                true,
+                format!("private tmpfs at {}", root.written.display()),
+            ));
+        }
+        return Ok(answer(
+            access == Access::Write,
+            format!(
+                "unlisted host entry is hidden; new entries are private to this run [{}]",
+                root.origin
+            ),
+        ));
+    }
     // Native runtime mounts and device operations are not ordinary subtree grants.
     // Give an honest indeterminate answer rather than inventing an allow/deny.
     if cfg!(target_os = "linux")
@@ -435,6 +453,12 @@ fn path_answer(
     }
     if let Some(rule) = verdict.rule {
         return Ok(granted(policy, &aliases, rule));
+    }
+    if !verdict.allowed && aliases.iter().any(|p| policy.view(p).is_some()) {
+        return Ok(answer(
+            false,
+            "blocked by private directory entry permissions",
+        ));
     }
     let mode = loaded.origin("mode", None);
     if policy.mode == Mode::Open {
@@ -464,8 +488,8 @@ fn socket_answer(
     paths: &ContextPaths,
     input: &str,
 ) -> Result<Answer> {
-    let aliases = resolve_path(input, paths)?;
     let written: PathBuf = expand_path(input, paths)?.components().collect();
+    let aliases = policy.inspection_aliases(&written)?;
     let (create, file) = edit_target(loaded);
     // Repair for a scalar setting, which replaces the inherited value.
     let set = |lines: &[&str]| -> Vec<String> {
@@ -653,7 +677,11 @@ fn rule_origin(rule: &Rule) -> String {
 /// a path is its origin, because lists are additive.
 fn path_entries(policy: &Policy, effect: Effect) -> Vec<(String, String)> {
     let mut entries = BTreeMap::new();
-    for rule in policy.rules.iter().filter(|r| r.effect == effect) {
+    for rule in policy
+        .rules
+        .iter()
+        .filter(|r| r.effect == effect && !r.field.starts_with("filesystem.private_directory."))
+    {
         for path in rule.paths() {
             entries.entry(path).or_insert_with(|| rule_origin(rule));
         }
@@ -762,6 +790,27 @@ pub fn show(
     for (field, _, effect) in p.filesystem.rules() {
         let entries = path_entries(policy, effect);
         list(&mut output, field, entries, all, origins);
+    }
+    for view in &policy.private_directories {
+        scalar(
+            &mut output,
+            "filesystem.private_directory.path",
+            view.root.written.display(),
+            &view.root.origin,
+            origins,
+        );
+        for field in [
+            "filesystem.private_directory.read_only",
+            "filesystem.private_directory.read_write",
+        ] {
+            let entries = policy
+                .rules
+                .iter()
+                .filter(|r| r.field == field && r.resolved.starts_with(&view.root.resolved))
+                .map(|r| (r.written.display().to_string(), r.origin.clone()))
+                .collect();
+            list(&mut output, field, entries, all, origins);
+        }
     }
     if !policy.ignored_denies.is_empty() {
         let entries = ignored_entries(loaded, policy, paths);

@@ -444,6 +444,42 @@ Mounts are parent-first, followed by inaccessible file/directory masks for denie
 Synthetic private tmpfs storage is not a host read/write grant. Explicit child
 grants are mounted after their parents; `/proc`, `/dev`, and `/sys` are reserved.
 
+### Private directories
+
+On Linux, `[[filesystem.private_directory]]` presents a fresh, writable,
+mode-0700 tmpfs at an existing directory for each launch. Only the selected
+host children appear there. For example, a child of the pi profile can use the
+regular agent configuration directly:
+
+```toml
+version = 1
+extends = "pi"
+
+[environment.set]
+PI_CODING_AGENT_DIR = "~/.pi/agent"
+
+[[filesystem.private_directory]]
+path = "~/.pi/agent"
+read_only = ["bin", "install", "auth.json", "settings.json", "models.json", "extensions", "npm"]
+read_write = ["sessions"]
+```
+
+- List the files and directories present on your machine. Each entry is one
+  immediate child name. The root must be an existing directory and each entry
+  an existing regular file or directory. A symlink at either location is an error.
+- Read-only entries expose the host contents, including credentials in this
+  example. Writable entries send changes to the host. All other new names,
+  including locks and caches, live only until the sandbox exits.
+- Locks in the tmpfs coordinate processes in the same run. Host processes and
+  separate launches use independent locks. A file bind retains its inode if a
+  host process replaces the file by rename. Start a new run to see the replacement.
+- Inheritance adds compatible entries at the same root. Overlapping roots and
+  conflicting grants are configuration errors. Broader host grants stop at the
+  tmpfs, including in open mode. Existing denies still apply inside mounted entries.
+- Use `profile show --origins` to inspect selections and `profile cani write-path`
+  to distinguish private writes from writes to host entries. macOS rejects this
+  option and the shipped macOS pi profile already supports regular configuration.
+
 ### Missing denied paths
 
 **Linux ignores denied paths absent at startup.** Notices show at most three paths

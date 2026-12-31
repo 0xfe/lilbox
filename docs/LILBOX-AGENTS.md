@@ -178,6 +178,15 @@ host files**, because a container can mount any path. Say so when you propose it
 A later profile's `service_ipc=false` or `network="deny"` closes these sockets again.
 Confirm the result with `profile cani read-path`, `write-path`, or `connect-socket`.
 
+## Linux private directories
+
+Use `[[filesystem.private_directory]]` when a program creates locks or caches
+beside shared configuration. Set `path` to the existing directory and list
+its existing immediate children under `read_only` or `read_write`. Unlisted
+host entries are hidden. New names are private to the run. Share a writable
+subdirectory for state that must persist. Private locks do not coordinate with
+other launches or host processes. See the pi example in `docs/profiles.md`.
+
 ## Linux missing paths
 
 Denied paths absent at startup are ignored for that run, with a console notice
