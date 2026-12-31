@@ -273,6 +273,10 @@ canonical spelling. For a nonexistent descendant, it canonicalizes the nearest
 existing ancestor and appends the remaining components. A dangling symlink or
 other resolution error fails rather than weakening the policy. This covers aliases
 such as `/tmp` and `/private/tmp`, as well as existing user-created symlinks.
+For the built-in Linux engine socket, an inaccessible symlink target can be
+excluded by closed mounts and the Unix socket filter. This check includes
+scratch storage and both spellings of grants. Other lookup failures propagate
+with the protected path in the diagnostic.
 
 The effective deny set includes the profile's `filesystem.deny`, the built-in
 credential list when enabled, the selected configuration directory, and the

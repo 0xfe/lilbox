@@ -456,6 +456,13 @@ creation using the existing mount backend. Create and review the local policy
 outside the sandbox before granting an untrusted agent that project. Existing
 local policies are masked and protected against ancestor renames.
 
+**Private Podman socket.** On some Linux hosts, `/run/docker.sock` points into
+a service directory that the launching user cannot search. A closed profile can
+start if it blocks Unix sockets, has no socket overrides, and its grants leave
+both the alias and the target directory outside the sandbox. This also applies to
+online profiles. If the directory cannot be resolved or a grant overlaps either
+location, lilbox reports the protected path and stops.
+
 ### Linux runtime isolation
 
 - User/PID/IPC/UTS namespaces; capabilities dropped; namespace/mount changes denied.

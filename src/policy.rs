@@ -238,17 +238,6 @@ impl Policy {
                 }
             }
         }
-        let credentials = credential_rules(paths, origins.0)?;
-        if policy.protect_credentials {
-            policy.rules.extend(credentials.iter().cloned());
-        }
-        // Protect configuration against changes that weaken later runs. Linux
-        // omits this exclusion if the directory is absent at startup.
-        policy.protect(&paths.config)?;
-        // Protect an existing project policy even when -p selected another profile.
-        // Linux's documented absent-deny limitation also applies to this pathname.
-        policy.protect(&paths.cwd.join(".lilbox/profile.toml"))?;
-        policy.validate_overrides(&credentials, last(|l| l.sets_network))?;
         if profile.runtime.temporary_directory {
             policy.rules.push(rule(
                 &paths.temporary,
@@ -265,6 +254,21 @@ impl Policy {
                 policy.temporary_tmpfs = Some(paths.temporary.clone());
             }
         }
+        let credentials = if policy.protect_credentials || policy.overrides().next().is_some() {
+            credential_rules(&policy, paths, origins.0)?
+        } else {
+            Vec::new()
+        };
+        if policy.protect_credentials {
+            policy.rules.extend(credentials.iter().cloned());
+        }
+        // Protect configuration against changes that weaken later runs. Linux
+        // omits this exclusion if the directory is absent at startup.
+        policy.protect(&paths.config)?;
+        // Protect an existing project policy even when -p selected another profile.
+        // Linux's documented absent-deny limitation also applies to this pathname.
+        policy.protect(&paths.cwd.join(".lilbox/profile.toml"))?;
+        policy.validate_overrides(&credentials, last(|l| l.sets_network))?;
         Ok(policy)
     }
 
@@ -327,33 +331,86 @@ fn rule(
 }
 
 /// Build the credential inventory as the earliest layer.
-fn credential_rules(paths: &ContextPaths, origin: &str) -> Result<Vec<Rule>> {
-    CREDENTIAL_PATHS
-        .iter()
-        .map(|input| {
-            let path = expand_path(input, paths)?;
-            let effect = Effect::Deny;
-            let field = "filesystem.protect_credentials";
-            // Service sockets are often symlinks that dangle while the service is
-            // stopped. That is normal for this fixed list, so deny the link itself.
-            // Links in the home directory still fail: their future target matters.
-            if input.starts_with('/')
-                && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink())
-                && !path.try_exists()?
-            {
-                return Ok(Rule {
-                    effect,
-                    written: path.clone(),
-                    resolved: path,
+fn credential_rules(policy: &Policy, paths: &ContextPaths, origin: &str) -> Result<Vec<Rule>> {
+    let mut rules = Vec::new();
+    for &input in CREDENTIAL_PATHS {
+        let path = expand_path(input, paths)?;
+        let system_socket = input == "/run/docker.sock";
+        if let Some(rule) = credential_rule(policy, &path, origin, system_socket)
+            .with_context(|| format!("cannot resolve protected path {}", path.display()))?
+        {
+            rules.push(rule);
+        }
+    }
+    Ok(rules)
+}
+
+/// A stopped service may leave a dangling socket alias. Keep that lexical deny
+/// so Linux can report it with other absent denies. Home credentials and user
+/// rules always go through ordinary path resolution.
+fn credential_rule(
+    policy: &Policy,
+    path: &Path,
+    origin: &str,
+    system_socket: bool,
+) -> Result<Option<Rule>> {
+    let field = "filesystem.protect_credentials";
+    if system_socket && fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        match path.try_exists() {
+            Ok(true) => {}
+            Ok(false) => {
+                return Ok(Some(Rule {
+                    effect: Effect::Deny,
+                    written: path.into(),
+                    resolved: path.into(),
                     layer: BUILT_IN_LAYER,
                     locked: false,
                     field,
                     origin: origin.into(),
-                });
+                }));
             }
-            rule(&path, effect, BUILT_IN_LAYER, field, origin)
-        })
-        .collect()
+            Err(error) => {
+                if cfg!(target_os = "linux")
+                    && error.raw_os_error() == Some(libc::EACCES)
+                    && private_socket_is_isolated(policy, path)?
+                {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    rule(path, Effect::Deny, BUILT_IN_LAYER, field, origin).map(Some)
+}
+
+/// The target itself cannot be inspected. Only rely on independent enforcement:
+/// a closed mount tree excludes both names and seccomp blocks Unix sockets.
+/// Include scratch and both spellings of every grant. If even the target's
+/// containing directory cannot be resolved, propagate the lookup error.
+fn private_socket_is_isolated(policy: &Policy, link: &Path) -> Result<bool> {
+    if policy.mode != Mode::Closed
+        || policy.service_ipc
+        || policy
+            .overrides()
+            .any(|r| r.effect == Effect::Override(Access::Socket))
+    {
+        return Ok(false);
+    }
+    let parent = link.parent().context("socket alias has no parent")?;
+    let alias = fs::canonicalize(parent)?.join(link.file_name().context("missing socket name")?);
+    let target = parent.join(fs::read_link(link)?);
+    let directory = fs::canonicalize(target.parent().context("socket target has no parent")?)?;
+    let intersects = |grant: &Path| {
+        [link, &alias, &directory]
+            .iter()
+            .any(|path| path.starts_with(grant) || grant.starts_with(path))
+    };
+    Ok(!policy
+        .rules
+        .iter()
+        .filter(|r| r.effect != Effect::Deny)
+        .flat_map(Rule::paths)
+        .any(|grant| intersects(grant)))
 }
 
 /// Require text paths because native policy renderers serialize them as text.
@@ -463,6 +520,84 @@ mod tests {
         assert!(resolve_path("${OTHER}/key", &paths).is_err());
         assert!(resolve_path("~someone/key", &paths).is_err());
         assert!(resolve_path("/tmp/a\nrule", &paths).is_err());
+    }
+
+    /// Exercise the kernel lookup with a fixture instead of the host's engine.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn private_engine_socket_requires_both_filesystem_and_ipc_isolation() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = ContextPaths {
+            home: root.path().into(),
+            cwd: root.path().into(),
+            config: root.path().join("config"),
+            temporary: root.path().join("tmp"),
+        };
+        let profile = crate::config::parse(
+            "version=1\nmode='closed'\nnetwork='allow'\n[filesystem]\nprotect_credentials=false\n[runtime]\nservice_ipc=false",
+        )
+        .unwrap();
+        let mut policy = Policy::resolve(&profile, &paths).unwrap();
+        let private = root.path().join("private");
+        let target = private.join("engine.sock");
+        let alias = root.path().join("engine.sock");
+        fs::create_dir(&private).unwrap();
+        symlink("private/engine.sock", &alias).unwrap();
+
+        // A stopped service can leave the system link dangling.
+        let deny = credential_rule(&policy, &alias, "test", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deny.resolved, alias);
+        assert!(credential_rule(&policy, &alias, "test", false).is_err());
+        // Only metadata is inspected by the policy builder.
+        fs::write(&target, []).unwrap();
+        let deny = credential_rule(&policy, &alias, "test", true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(deny.resolved, fs::canonicalize(&target).unwrap());
+
+        assert!(private_socket_is_isolated(&policy, &alias).unwrap());
+        policy.mode = Mode::Open;
+        assert!(!private_socket_is_isolated(&policy, &alias).unwrap());
+        policy.mode = Mode::Closed;
+        policy.service_ipc = true;
+        assert!(!private_socket_is_isolated(&policy, &alias).unwrap());
+        policy.service_ipc = false;
+        for (path, effect) in [
+            (root.path(), Effect::Allow(Access::Read)),
+            (private.as_path(), Effect::Allow(Access::Write)),
+            (private.join("child").as_path(), Effect::Allow(Access::Read)),
+            (
+                root.path().join("other.sock").as_path(),
+                Effect::Override(Access::Socket),
+            ),
+        ] {
+            policy
+                .rules
+                .push(rule(path, effect, 1, "test", "test").unwrap());
+            assert!(!private_socket_is_isolated(&policy, &alias).unwrap());
+            policy.rules.pop();
+        }
+
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root may retain DAC_OVERRIDE. The selection checks above still run.
+        if alias
+            .try_exists()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            assert!(
+                credential_rule(&policy, &alias, "test", true)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(credential_rule(&policy, &alias, "test", false).is_err());
+            policy.service_ipc = true;
+            assert!(credential_rule(&policy, &alias, "test", true).is_err());
+        }
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     /// Future descendants must follow existing aliases without accepting dangling links.
