@@ -88,12 +88,12 @@ impl Policy {
             real.parent().is_some()
                 && !["/proc", "/dev", "/sys"]
                     .iter()
-                    .any(|p| real.starts_with(p)),
+                    .any(|p| real.starts_with(p) || root.written.starts_with(p)),
             "reserved private directory: {}",
             path.display()
         );
         ensure!(
-            fs::symlink_metadata(&path)
+            fs::symlink_metadata(&root.written)
                 .with_context(|| format!("private directory {}", path.display()))?
                 .is_dir(),
             "private directory must be an existing directory, not a symlink: {}",
@@ -201,7 +201,12 @@ impl Policy {
                     "socket override overlaps private directory {}",
                     root.display()
                 );
-                if let Ok(suffix) = r.written.strip_prefix(&v.root.written) {
+                for suffix in v
+                    .root
+                    .paths()
+                    .iter()
+                    .filter_map(|p| r.written.strip_prefix(p).ok())
+                {
                     ensure!(
                         r.resolved == root.join(suffix),
                         "redirected grant in private directory: {}",

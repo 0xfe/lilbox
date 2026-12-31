@@ -119,6 +119,10 @@ and no group/other write permission; see [profile integrity](docs/profiles.md#pr
 
 **Linux:** denied paths that do not exist at startup are ignored for that run. Existing denies stay protected. See [Linux permissions](docs/profiles.md#missing-denied-paths).
 
+On Linux, a program can read its usual config files and create private locks
+beside them. Select which files to share with a
+[private directory](docs/profiles.md#private-directories).
+
 ### Customize a profile
 
 Edit `.lilbox/profile.toml` for project-specific permissions, or one of the global

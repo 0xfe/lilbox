@@ -22,6 +22,7 @@ fn private_directory_validation_and_inheritance() {
     let config = root.join("config");
     fs::create_dir(&config).unwrap();
     fs::create_dir(root.join("store")).unwrap();
+    std::os::unix::fs::symlink("store", root.join("alias")).unwrap();
     fs::write(root.join("store/settings"), "regular").unwrap();
     fs::create_dir(root.join("store/sessions")).unwrap();
     std::os::unix::fs::symlink("settings", root.join("store/link")).unwrap();
@@ -77,6 +78,10 @@ fn private_directory_validation_and_inheritance() {
             "conflicts with read_only",
         ),
         ("[filesystem]\ndeny=['store']", "covered by deny"),
+        (
+            "[[filesystem.private_directory]]\npath='alias/'",
+            "not a symlink",
+        ),
         ("[[filesystem.private_directory]]\npath='/proc'", "reserved"),
     ] {
         child(suffix);
