@@ -317,16 +317,16 @@ fn arguments(
             .collect();
         while let Some(path) = pending.pop() {
             for prefix in path.ancestors() {
-                if fs::symlink_metadata(prefix).is_ok_and(|m| m.file_type().is_symlink())
-                    && links.insert(prefix.to_path_buf())
-                {
-                    let target = fs::read_link(prefix)?;
-                    pending.push(
-                        prefix
-                            .parent()
-                            .context("symlink without parent")?
-                            .join(&target),
-                    );
+                if !prefix.is_symlink() {
+                    continue;
+                }
+                let parent = prefix.parent().context("symlink without parent")?;
+                // Emit the link in its real directory. A lexical parent can
+                // itself be a link to a tree that has yet to be mounted.
+                let directory = fs::canonicalize(parent)?;
+                let link = directory.join(prefix.file_name().context("symlink without name")?);
+                if links.insert(link) {
+                    pending.push(directory.join(fs::read_link(prefix)?));
                 }
             }
         }
