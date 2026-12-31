@@ -172,6 +172,36 @@ fn closed_grants_persist_writes_and_do_not_expose_ungranted_home() {
     denied(f.run("isolated", &["/bin/sh", "-c", "mkdir /ungranted"]));
 }
 
+/// A file grant may follow a loader alias through a symlinked package directory.
+#[test]
+#[ignore = "requires Linux bubblewrap and user namespaces; run just test-sandbox"]
+fn closed_grant_through_nested_package_links() {
+    let f = Fixture::new();
+    let package = f.home.join("packages/v1");
+    fs::create_dir_all(package.join("bin")).unwrap();
+    fs::create_dir(package.join("lib")).unwrap();
+    fs::write(package.join("lib/loader"), "loader").unwrap();
+    fs::write(package.join("lib/sibling"), "sibling").unwrap();
+    symlink("packages/v1", f.home.join("current")).unwrap();
+    symlink("../lib/loader", package.join("bin/loader")).unwrap();
+    symlink("current/bin/loader", f.home.join("loader")).unwrap();
+    f.profile(
+        "loader",
+        "version=1\nextends='isolated'\nnetwork='allow'\n[filesystem]\nallow_read=['~/loader']",
+    );
+    assert_eq!(
+        succeeds(f.run(
+            "loader",
+            &["/bin/cat", f.home.join("loader").to_str().unwrap()]
+        )),
+        "loader"
+    );
+    denied(f.run(
+        "loader",
+        &["/bin/cat", package.join("lib/sibling").to_str().unwrap()],
+    ));
+}
+
 /// Missing denies must not freeze parents, and the notice must list at most three.
 #[test]
 #[ignore = "requires Linux bubblewrap and user namespaces; run just test-sandbox"]

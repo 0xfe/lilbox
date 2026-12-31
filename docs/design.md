@@ -274,6 +274,15 @@ existing ancestor and appends the remaining components. A dangling symlink or
 other resolution error fails rather than weakening the policy. This covers aliases
 such as `/tmp` and `/private/tmp`, as well as existing user-created symlinks.
 
+In closed Linux profiles, bubblewrap recreates each symlink in its canonical
+parent directory. A grant can traverse several package links before reaching a
+file, even when the containing package tree is outside the grants.
+
+For the built-in Linux engine socket, an inaccessible symlink target can be
+excluded by closed mounts and the Unix socket filter. This check includes
+scratch storage and both spellings of grants. Other lookup failures propagate
+with the protected path in the diagnostic.
+
 The effective deny set includes the profile's `filesystem.deny`, the built-in
 credential list when enabled, the selected configuration directory, and the
 selected profile and every ancestor profile's resolved target. Protecting an
