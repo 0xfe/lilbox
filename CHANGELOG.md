@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 — 2026-12-31
+
+- On Linux, use `[[filesystem.private_directory]]` to give each launch a fresh
+  writable directory. Choose which host files and subdirectories appear there
+  and which can be changed. Other writes disappear when the sandbox exits.
+- Fix startup for closed Linux profiles on hosts where `/run/docker.sock`
+  points into a private Podman directory. The socket stays blocked.
+- Fix Linux startup when the dynamic loader path contains nested symlinks.
+- **Changed** — lilbox no longer bundles a `pi` profile. The installer preserves
+  your existing `pi.toml`. For a new setup, follow the
+  [pi configuration guide](docs/profiles.md#configure-pi).
+
 ## 0.5.1 — 2026-12-30
 
 - Add `runtime.clipboard`, which opens or closes the desktop clipboard. It is on in
