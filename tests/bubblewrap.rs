@@ -187,7 +187,7 @@ fn closed_grant_through_nested_package_links() {
     symlink("current/bin/loader", f.home.join("loader")).unwrap();
     f.profile(
         "loader",
-        "version=1\nextends='isolated'\n[filesystem]\nallow_read=['~/loader']",
+        "version=1\nextends='isolated'\nnetwork='allow'\n[filesystem]\nallow_read=['~/loader']",
     );
     assert_eq!(
         succeeds(f.run(
